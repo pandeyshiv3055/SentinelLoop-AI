@@ -15,8 +15,8 @@ class Settings(BaseSettings):
     GATEWAY_FAKE: bool = False
 
     # LLM routing (LiteLLM model strings), comma separated, in priority order
-    LLM_VISION_MODELS: str = "gemini/gemini-2.0-flash,ollama/llava"
-    LLM_TEXT_MODELS: str = "gemini/gemini-2.0-flash,ollama/llama3.1"
+    LLM_VISION_MODELS: str = "gemini/gemini-3.1-flash-lite,ollama/llava"
+    LLM_TEXT_MODELS: str = "gemini/gemini-3.1-flash-lite,ollama/llama3.1"
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     GEMINI_API_KEY: Optional[str] = None
     OPENAI_API_KEY: Optional[str] = None
