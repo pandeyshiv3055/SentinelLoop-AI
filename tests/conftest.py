@@ -58,6 +58,54 @@ def _clean_tables(app_module):
 
 
 @pytest.fixture()
+def fake_gateway():
+    from backend.ai.gateway import FakeGateway, set_gateway
+
+    gw = FakeGateway()
+    set_gateway(gw)
+    yield gw
+    set_gateway(None)
+
+
+@pytest.fixture()
+def ai_client(app_module, fake_gateway, monkeypatch, tmp_path):
+    """TestClient with AI enabled, FakeGateway, temp LangGraph DB, temp outbox."""
+    from fastapi.testclient import TestClient
+
+    from backend.config import reset_settings_cache
+    from backend.database import SessionLocal
+    from backend.models import AiAuditLog, AiTriage
+
+    monkeypatch.setenv("AI_ENABLED", "true")
+    monkeypatch.setenv("LANGGRAPH_DB", str(tmp_path / "lg.db").replace("\\", "/"))
+    monkeypatch.setenv("OUTBOX_DIR", str(tmp_path / "outbox").replace("\\", "/"))
+    monkeypatch.setenv("CHROMA_DIR", str(tmp_path / "chroma").replace("\\", "/"))
+    monkeypatch.setenv("EMBEDDER", "hash")
+    reset_settings_cache()
+    db = SessionLocal()
+    db.query(AiTriage).delete()
+    db.query(AiAuditLog).delete()
+    db.commit()
+    db.close()
+    with TestClient(app_module.app) as c:
+        yield c
+    monkeypatch.delenv("AI_ENABLED", raising=False)
+    reset_settings_cache()
+
+
+def wait_for(predicate, timeout=8.0, interval=0.05):
+    import time
+
+    end = time.time() + timeout
+    while time.time() < end:
+        val = predicate()
+        if val:
+            return val
+        time.sleep(interval)
+    return None
+
+
+@pytest.fixture()
 def make_alert(db_session):
     from backend.models import Alert
 

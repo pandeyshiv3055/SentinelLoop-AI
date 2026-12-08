@@ -18,6 +18,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
+from backend.config import get_settings
 from backend.database import SessionLocal, get_db, init_db
 from backend.detector import DEFAULT_NORMALIZED_ZONE, VideoMonitorService
 from backend.models import Alert, RuleConfig
@@ -113,6 +114,23 @@ def _threadsafe_event_dispatch(event_type: str, alert_payload: dict) -> None:
     }
     asyncio.run_coroutine_threadsafe(ws_manager.broadcast(message), loop)
 
+    if event_type == "NEW_ALERT" and get_settings().AI_ENABLED:
+        try:
+            from backend.ai.graph.runner import runner
+
+            runner.enqueue_alert(alert_payload)
+        except Exception as exc:  # AI must never break alerting
+            logger.warning("AI enqueue failed: %s", exc)
+
+
+_background_tasks: set = set()
+
+
+def _spawn(coro) -> None:
+    task = asyncio.ensure_future(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
 
 monitor_service = VideoMonitorService(
     clips_dir=CLIPS_DIR,
@@ -168,10 +186,21 @@ async def lifespan(app: FastAPI):
     init_db()
     _ensure_default_rule_config()
     main_event_loop = asyncio.get_running_loop()
+    ai_runner = None
+    if get_settings().AI_ENABLED:
+        try:
+            from backend.ai.graph.runner import runner as ai_runner
+
+            await ai_runner.start(notifier=ws_manager.broadcast)
+        except Exception as exc:
+            logger.exception("AI runner failed to start; continuing without AI: %s", exc)
+            ai_runner = None
     logger.info("GuardVision AI backend initialized.")
     yield
     logger.info("Shutting down GuardVision AI video monitor...")
     shutdown_event.set()
+    if ai_runner is not None:
+        await ai_runner.stop()
     await ws_manager.close_all()
     monitor_service.stop()
 
@@ -196,6 +225,10 @@ app.add_middleware(
 )
 
 app.mount("/storage", StaticFiles(directory=STORAGE_DIR), name="storage")
+
+from backend.routers import ai as ai_router  # noqa: E402
+
+app.include_router(ai_router.router)
 
 
 @app.get("/api/health")
@@ -394,6 +427,18 @@ async def review_alert(
         }
     )
     logger.info("Manager reviewed Alert #%s -> %s", alert_id, review.decision)
+    if get_settings().AI_ENABLED:
+        try:
+            from backend.ai.graph.runner import runner
+
+            _spawn(
+                runner.resume_alert(
+                    alert_id,
+                    {"decision": review.decision, "note": alert.manager_note, "reviewer": "manager"},
+                )
+            )
+        except Exception as exc:
+            logger.warning("AI resume scheduling failed: %s", exc)
     return alert
 
 
