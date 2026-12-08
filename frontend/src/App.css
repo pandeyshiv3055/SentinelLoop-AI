@@ -1110,3 +1110,17 @@
 .copilot-input-row { display: flex; gap: 6px; padding: 8px; border-top: 1px solid #e2e8f0; }
 .copilot-input-row input { flex: 1; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
 .copilot-input-row button { padding: 6px 10px; border: none; border-radius: 6px; background: #0f172a; color: #fff; cursor: pointer; }
+
+/* ---- Ops panel ---- */
+.ops-fab { position: fixed; left: 20px; bottom: 20px; width: 44px; height: 44px; border-radius: 50%; border: none; background: #0f172a; color: #fff; cursor: pointer; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(15,23,42,.35); z-index: 50; }
+.ops-panel { position: fixed; left: 20px; bottom: 74px; width: 360px; max-height: 75vh; overflow-y: auto; background: #fff; border: 1px solid #dbe3ef; border-radius: 12px; box-shadow: 0 10px 30px rgba(15,23,42,.18); padding: 12px 14px; z-index: 50; font-size: 13px; }
+.ops-head { font-weight: 700; margin-bottom: 8px; }
+.ops-section { margin: 12px 0 4px; font-weight: 600; color: #334155; }
+.ops-grid { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; margin: 0; }
+.ops-grid dt { color: #64748b; } .ops-grid dd { margin: 0; text-align: right; font-weight: 600; }
+.ops-muted { color: #94a3b8; margin: 4px 0; font-size: 12px; }
+.ops-warning { background: #fffbeb; border: 1px solid #fcd34d; border-radius: 6px; padding: 6px 8px; margin: 4px 0; font-size: 12px; }
+.ops-proposal { border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 8px; margin: 4px 0; }
+.ops-actions { display: flex; gap: 6px; margin-top: 4px; }
+.ops-btn { padding: 4px 10px; border: 1px solid #94a3b8; border-radius: 6px; background: #fff; cursor: pointer; font-size: 12px; margin-top: 4px; }
+.ops-approve { background: #16a34a; color: #fff; border-color: #16a34a; }

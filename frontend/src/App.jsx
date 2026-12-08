@@ -23,10 +23,11 @@ import {
 import './App.css';
 import AiTriagePanel from './components/AiTriagePanel';
 import CopilotDrawer from './components/CopilotDrawer';
+import OpsPanel from './components/OpsPanel';
 
-const API_BASE = 'http://localhost:8000';
-const WS_URL = 'ws://localhost:8000/ws/notifications';
-const WS_FALLBACK_URL = 'ws://127.0.0.1:8000/ws/notifications';
+const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://localhost:8000';
+const WS_URL = `${API_BASE.replace(/^http/, 'ws')}/ws/notifications`;
+const WS_FALLBACK_URL = WS_URL.replace('//localhost', '//127.0.0.1');
 const INITIAL_VISIBLE_ALERTS = 15;
 
 const RULE_LABELS = {
@@ -1114,6 +1115,7 @@ export default function App() {
         </aside>
       </main>
       <CopilotDrawer apiBase={API_BASE} />
+      <OpsPanel apiBase={API_BASE} />
     </div>
   );
 }

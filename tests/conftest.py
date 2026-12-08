@@ -46,7 +46,7 @@ def db_session():
 @pytest.fixture(autouse=True)
 def _clean_tables(app_module):
     from backend.database import SessionLocal
-    from backend.models import AiAuditLog, AiTriage, Alert, WorkflowRun
+    from backend.models import AiAuditLog, AiTriage, Alert, GatewayCall, RuleChangeRequest, RuleConfig, WorkflowRun
 
     db = SessionLocal()
     try:
@@ -54,6 +54,13 @@ def _clean_tables(app_module):
         db.query(AiTriage).delete()
         db.query(AiAuditLog).delete()
         db.query(WorkflowRun).delete()
+        db.query(GatewayCall).delete()
+        db.query(RuleChangeRequest).delete()
+        cfg = db.query(RuleConfig).first()
+        if cfg is not None:
+            cfg.loiter_seconds = 10.0
+            cfg.unattended_seconds = 8.0
+            cfg.zone_consecutive_frames = 5
         db.commit()
     finally:
         db.close()

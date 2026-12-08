@@ -218,7 +218,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[o.strip() for o in get_settings().CORS_ORIGINS.split(",") if o.strip()] or ["*"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -233,12 +233,14 @@ observability.setup(app, fps_provider=lambda: monitor_service.get_status().get("
 from backend.routers import ai as ai_router  # noqa: E402
 from backend.routers import copilot as copilot_router  # noqa: E402
 from backend.routers import governance as governance_router  # noqa: E402
+from backend.routers import ops as ops_router  # noqa: E402
 from backend.routers import workflows as workflows_router  # noqa: E402
 
 app.include_router(ai_router.router)
 app.include_router(governance_router.router)
 app.include_router(copilot_router.router)
 app.include_router(workflows_router.router)
+app.include_router(ops_router.router)
 
 
 @app.get("/api/health")

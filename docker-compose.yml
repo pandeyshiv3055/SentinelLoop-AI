@@ -1,0 +1,79 @@
+# Optional packaging. Nothing in the test suite requires Docker.
+#   docker compose up --build                       backend + frontend (SQLite)
+#   docker compose --profile pg up --build          + Postgres (set DATABASE_URL below)
+#   docker compose --profile obs up                 + Arize Phoenix tracing UI on :6006
+#   docker compose --profile local-llm up           + Ollama on :11434
+#   docker compose --profile cloud up               + MinIO (S3-compatible) on :9000/:9001
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CORS_ORIGINS: "http://localhost:5173,http://localhost:8080"
+      OLLAMA_BASE_URL: "http://ollama:11434"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://phoenix:6006/v1/traces"
+      # DATABASE_URL: "postgresql+psycopg://guardvision:guardvision@postgres:5432/guardvision"
+    ports:
+      - "8000:8000"
+    volumes:
+      - gv_storage:/app/storage
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+      args:
+        VITE_API_BASE: "http://localhost:8000"
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    profiles: ["pg"]
+    environment:
+      POSTGRES_USER: guardvision
+      POSTGRES_PASSWORD: guardvision
+      POSTGRES_DB: guardvision
+    ports:
+      - "5432:5432"
+    volumes:
+      - gv_pg:/var/lib/postgresql/data
+
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    profiles: ["obs"]
+    ports:
+      - "6006:6006"
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["local-llm"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - gv_ollama:/root/.ollama
+
+  minio:
+    image: minio/minio:latest
+    profiles: ["cloud"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: guardvision
+      MINIO_ROOT_PASSWORD: guardvision123
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - gv_minio:/data
+
+volumes:
+  gv_storage:
+  gv_pg:
+  gv_ollama:
+  gv_minio:
