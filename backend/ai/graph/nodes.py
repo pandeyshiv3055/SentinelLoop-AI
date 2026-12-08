@@ -10,7 +10,7 @@ from langgraph.types import interrupt
 from backend.ai import prompts
 from backend.ai.gateway import get_gateway
 from backend.ai.governance import audit
-from backend.ai.governance.policy import enforce, sanitize_for_prompt
+from backend.ai.governance.policy import enforce, redact, sanitize_for_prompt
 from backend.ai.graph.state import TriageState
 from backend.ai.schemas import LLMTriageOutput, SopCitation, TriageResult, VisionFinding
 from backend.ai.vision import prepare_image_b64
@@ -204,9 +204,10 @@ async def post_review(state: TriageState) -> dict:
     result = state["result"]
     alert_id = int(result["alert_id"])
     dec = decision.get("decision", "")
+    safe_note, _redactions = redact(decision.get("note") or "")
     await asyncio.to_thread(
         audit.log, "HUMAN_REVIEW", alert_id, result["model_used"], result["prompt_version"], None,
-        {"ai_recommendation": result["recommendation"], "note": decision.get("note")},
+        {"ai_recommendation": result["recommendation"], "note": safe_note},
         dec, decision.get("reviewer", "manager"),
         audit.agreement(result["recommendation"], dec) if dec else None,
     )

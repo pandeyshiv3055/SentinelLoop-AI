@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import './App.css';
 import AiTriagePanel from './components/AiTriagePanel';
+import CopilotDrawer from './components/CopilotDrawer';
 
 const API_BASE = 'http://localhost:8000';
 const WS_URL = 'ws://localhost:8000/ws/notifications';
@@ -1112,6 +1113,7 @@ export default function App() {
           </div>
         </aside>
       </main>
+      <CopilotDrawer apiBase={API_BASE} />
     </div>
   );
 }

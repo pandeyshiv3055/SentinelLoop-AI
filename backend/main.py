@@ -231,8 +231,12 @@ from backend import observability  # noqa: E402
 observability.setup(app, fps_provider=lambda: monitor_service.get_status().get("fps", 0.0))
 
 from backend.routers import ai as ai_router  # noqa: E402
+from backend.routers import copilot as copilot_router  # noqa: E402
+from backend.routers import governance as governance_router  # noqa: E402
 
 app.include_router(ai_router.router)
+app.include_router(governance_router.router)
+app.include_router(copilot_router.router)
 
 
 @app.get("/api/health")
