@@ -9,6 +9,7 @@ from backend.ai.graph.build import build_graph
 from backend.ai.graph.nodes import set_notifier
 from backend.database import SessionLocal
 from backend.models import AiTriage
+from backend.observability import span
 
 logger = logging.getLogger("guardvision.runner")
 
@@ -127,7 +128,15 @@ class TriageRunner:
                 await self.checkpointer.adelete_thread(cfg["configurable"]["thread_id"])
             except Exception:
                 pass
-        await self.graph.ainvoke({"alert": alert, "degraded": False, "overrides": []}, cfg)
+        with span(
+            "alert.triage",
+            **{
+                "alert.id": alert_id,
+                "alert.rule_type": alert.get("rule_type"),
+                "alert.severity": alert.get("severity"),
+            },
+        ):
+            await self.graph.ainvoke({"alert": alert, "degraded": False, "overrides": []}, cfg)
         self.stats["processed"] += 1
 
     async def is_awaiting_review(self, alert_id: int) -> bool:
@@ -152,7 +161,8 @@ class TriageRunner:
                         break
                 else:
                     return False
-            await self.graph.ainvoke(Command(resume=decision), _thread_cfg(alert_id))
+            with span("alert.review_resume", **{"alert.id": alert_id, "review.decision": decision.get("decision")}):
+                await self.graph.ainvoke(Command(resume=decision), _thread_cfg(alert_id))
             return True
         except Exception as exc:
             logger.exception("resume_alert failed for %s: %s", alert_id, exc)

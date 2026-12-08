@@ -15,6 +15,7 @@ from pydantic import BaseModel, ValidationError
 
 from backend.ai.schemas import GatewayResult
 from backend.config import Settings, get_settings
+from backend.observability import traced_gateway
 
 logger = logging.getLogger("guardvision.gateway")
 
@@ -183,6 +184,7 @@ class LLMGateway:
             await asyncio.sleep(self.backoff_sec)
             return await asyncio.wait_for(self._completion_fn(model, messages, timeout), timeout + 2)
 
+    @traced_gateway
     async def complete(
         self,
         task: str,
@@ -281,6 +283,7 @@ class FakeGateway(LLMGateway):
     def models_for(self, task: str) -> List[str]:
         return ["fake/model"]
 
+    @traced_gateway
     async def complete(self, task, messages, response_model=None, alert_id=None) -> GatewayResult:
         self.calls.append({"task": task, "messages": messages, "alert_id": alert_id})
         if self.delay:

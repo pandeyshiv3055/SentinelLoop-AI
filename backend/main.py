@@ -226,6 +226,10 @@ app.add_middleware(
 
 app.mount("/storage", StaticFiles(directory=STORAGE_DIR), name="storage")
 
+from backend import observability  # noqa: E402
+
+observability.setup(app, fps_provider=lambda: monitor_service.get_status().get("fps", 0.0))
+
 from backend.routers import ai as ai_router  # noqa: E402
 
 app.include_router(ai_router.router)

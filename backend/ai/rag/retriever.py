@@ -5,6 +5,7 @@ from typing import List
 from backend.ai.rag.ingest import ensure_ingested
 from backend.ai.rag.store import get_collection, get_embedder
 from backend.ai.schemas import SopCitation
+from backend.observability import span
 
 MAX_DISTANCE = 0.9  # cosine distance; anything farther is dropped
 HISTORY_K = 2
@@ -25,6 +26,14 @@ def build_query(alert: dict) -> str:
 
 def retrieve(alert: dict, k: int = 4) -> List[SopCitation]:
     """Return up to k SOP citations (+ up to 2 history citations). Empty list is valid."""
+    with span("rag.retrieve", k=k, **{"alert.id": alert.get("id")}) as sp:
+        out = _retrieve(alert, k)
+        sp.set_attribute("rag.results", len(out))
+        sp.set_attribute("rag.top_score", float(out[0].score) if out else 0.0)
+        return out
+
+
+def _retrieve(alert: dict, k: int) -> List[SopCitation]:
     ensure_ingested()
     emb = get_embedder()
     qvec = emb.embed([build_query(alert)])
