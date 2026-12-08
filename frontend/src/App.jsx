@@ -21,6 +21,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import './App.css';
+import AiTriagePanel from './components/AiTriagePanel';
 
 const API_BASE = 'http://localhost:8000';
 const WS_URL = 'ws://localhost:8000/ws/notifications';
@@ -83,6 +84,7 @@ export default function App() {
   const [filterStatus, setFilterStatus] = useState('PENDING'); // 'PENDING' | 'APPROVED' | 'DISAPPROVED' | 'ALL'
   const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_ALERTS);
   const [noteDrafts, setNoteDrafts] = useState({});
+  const [aiTriage, setAiTriage] = useState({});
   const [reviewingIds, setReviewingIds] = useState({});
   const [highlightedAlertId, setHighlightedAlertId] = useState(null);
 
@@ -259,6 +261,12 @@ export default function App() {
           const payload = JSON.parse(evt.data);
           const eventType = payload.event || payload.type;
           if (eventType === 'PONG') return;
+          if (eventType === 'AI_TRIAGE_READY') {
+            if (payload.alert_id && payload.triage) {
+              setAiTriage((prev) => ({ ...prev, [payload.alert_id]: payload.triage }));
+            }
+            return;
+          }
           const incoming = payload.alert;
           if (!incoming || !incoming.id) return;
 
@@ -1004,6 +1012,16 @@ export default function App() {
                           </>
                         )}
                       </div>
+
+                      <AiTriagePanel
+                        alertId={alert.id}
+                        triage={aiTriage[alert.id]}
+                        apiBase={API_BASE}
+                        disabled={!isPending || isBusy}
+                        onUseNote={(text) =>
+                          setNoteDrafts((prev) => ({ ...prev, [alert.id]: text }))
+                        }
+                      />
 
                       {/* Manager Approval Controls OR Locked Decision State */}
                       {isPending ? (
