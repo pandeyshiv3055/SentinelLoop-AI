@@ -35,6 +35,7 @@ class Settings(BaseSettings):
 
     # Governance
     FACE_BLUR_ENABLED: bool = True
+    FACE_MODEL_PATH: str = "models/face_detection_yunet_2023mar.onnx"
 
     # Workflows
     ACTIVE_PLAYBOOK: str = "security_ops"

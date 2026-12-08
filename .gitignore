@@ -31,3 +31,9 @@ storage/fontlist-*.json
 # OS / IDE
 .DS_Store
 Thumbs.db
+
+storage/e2e*
+storage/*.db
+frontend/test-results/
+frontend/playwright-report/
+scratch_*

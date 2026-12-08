@@ -114,3 +114,113 @@ cd ..
 | `GET` | `/api/alerts?status=ALL` | List alerts newest-first (`ALL`, `PENDING`, `APPROVED`, `DISAPPROVED`) |
 | `POST` | `/api/alerts/{id}/review` | Record manager `APPROVED` / `DISAPPROVED` decision & note |
 | `WS` | `/ws/notifications` | Real-time `NEW_ALERT`, `ALERT_CLIP_READY`, `ALERT_UPDATED` stream |
+
+
+---
+
+## AI Engineering Platform (optional, off by default)
+
+Everything below is **additive**. With `AI_ENABLED=false` (the default) GuardVision behaves exactly as before.
+
+```text
+YOLO + ByteTrack thread (detector.py)         <- 24 FPS, never calls an LLM
+        | NEW_ALERT (main._threadsafe_event_dispatch -> asyncio queue, non-blocking)
+        v
+LangGraph triage:  load_image(face blur) -> vision_verify -> retrieve_policy (RAG)
+                   -> risk_score -> governance_gate -> persist_and_notify -> await_review (human)
+        | AI_TRIAGE_READY (WebSocket)                        ^ resumes on POST /api/alerts/{id}/review
+        v                                                    |
+React console: AI badge, SOP citations, "Use AI note"  ------+   (AI only advises; humans decide)
+        v
+Post-review workflow playbook (YAML) -> outbox / Slack / Jira / evidence pack / archive
+```
+
+### Configuration (`.env`, see `.env.example`)
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `AI_ENABLED` | `false` | Master switch for triage, copilot, RAG and workflows |
+| `GATEWAY_FAKE` | `false` | Deterministic fake LLM (demos / E2E, no network) |
+| `LLM_VISION_MODELS` / `LLM_TEXT_MODELS` | Gemini then Ollama | Ordered LiteLLM routes; first failure falls back to the next |
+| `GEMINI_API_KEY` / `OPENAI_API_KEY` | empty | Provider keys (models without a key are skipped) |
+| `REMOTE_VLM_ALLOWED` | `true` | `false` = only local `ollama/...` models are ever used |
+| `LLM_MAX_COST_USD_PER_DAY` | `2.0` | Daily budget; exceeded = AI degrades, alerts still work |
+| `FACE_BLUR_ENABLED` | `true` | Haar-cascade face blur before any model sees a snapshot |
+| `EMBEDDER` | `local` | `local` (MiniLM, falls back to hash if unavailable) or `hash` |
+| `OTEL_ENABLED` / `OTEL_EXPORTER_OTLP_ENDPOINT` | `false` / Phoenix | Tracing |
+| `ACTIVE_PLAYBOOK` / `WORKFLOW_DRY_RUN` | `security_ops` / `true` | Workflow playbook; dry run writes to `storage/outbox` instead of calling Slack/Jira |
+| `DATABASE_URL` | SQLite | Use `postgresql+psycopg://...` for Postgres (`requirements-optional.txt`) |
+| `STORAGE_BACKEND` / `S3_*` | `local` | S3/MinIO evidence archive |
+| `CORS_ORIGINS` / `VITE_API_BASE` | `*` / `http://localhost:8000` | Backend CORS list; frontend API base |
+
+Quick demo without a camera or API key:
+
+```powershell
+$env:AI_ENABLED="true"; $env:GATEWAY_FAKE="true"; $env:EMBEDDER="hash"
+.venv\Scripts\python.exe -m scripts.seed_demo          # 4 demo alerts
+.venv\Scripts\uvicorn backend.main:app --port 8000     # then open the React console
+```
+
+### New endpoints
+
+| Area | Endpoints |
+| :--- | :--- |
+| AI | `GET /api/ai/triage/{id}`, `POST /api/ai/triage/{id}/rerun`, `GET /api/ai/gateway/health`, `POST /api/ai/gateway-smoke`, `POST /api/ai/rag/reindex`, `GET /api/ai/rag/search` |
+| Copilot | `POST /api/copilot/chat` (read-only tools + rule *proposals*) |
+| Governance | `GET /api/governance/audit/{alert_id}`, `GET /api/governance/summary`, `POST/GET /api/governance/rule-changes`, `POST .../{id}/approve\|reject` (needs `X-Role: manager`), `POST /api/governance/drafts` |
+| Workflows | `GET /api/workflows/playbooks`, `GET/POST /api/workflows/active`, `GET /api/workflows/runs`, `POST /api/workflows/dry-run/{alert_id}` |
+| Ops | `GET /api/ops/telemetry`, `GET /api/ops/drift`, `POST /api/ops/drift/propose` |
+| WebSocket | new event `AI_TRIAGE_READY` on `/ws/notifications` |
+
+### Guarantees (all covered by tests)
+
+* The detector thread never waits on AI; 20 slow concurrent triage jobs do not slow dispatch or the API.
+* AI never changes an alert's status. HIGH-severity alerts always need a human, and the guardrail raises an under-rated risk.
+* Rule changes from the copilot, MCP or drift detection are **proposals** that a manager must approve (applied values need a monitoring restart).
+* Notes are PII-redacted before reaching prompts, the audit log, RAG history and workflow payloads; prompts wrap untrusted text in `<untrusted>` tags.
+* RAG citations that were not retrieved are dropped; no tool can approve alerts or start/stop streams.
+
+### MCP server
+
+```powershell
+.venv\Scripts\python.exe -m backend.mcp_server          # stdio (backend must be running on :8000)
+npx @modelcontextprotocol/inspector .venv\Scripts\python.exe -m backend.mcp_server
+```
+Tools: `list_alerts`, `get_alert_with_triage`, `search_sops`, `update_loiter_rule` (proposal only), `draft_review_note`.
+
+### Observability
+
+Set `OTEL_ENABLED=true`, run Arize Phoenix (`docker compose --profile obs up phoenix`, UI on `:6006`), trigger an alert: one trace spans `alert.triage` -> graph nodes -> `rag.retrieve` -> `gateway.complete`. Images and keys are never recorded.
+
+### Workflow playbooks
+
+`backend/ai/workflows/playbooks/*.yaml` (`security_ops`, `warehouse_safety`). Switch with `ACTIVE_PLAYBOOK` or `POST /api/workflows/active`. Triggers: `alert_approved` (with `severity_in`) and `alert_disapproved`. Actions: `llm_summary`, `slack_webhook`, `create_ticket`, `email_draft`, `evidence_pack`, `archive_clip`, `ehs_log`, `false_alarm_log`.
+
+### Testing
+
+```powershell
+.venv\Scripts\python.exe -m pytest -q                 # unit + API + WebSocket + golden evals (offline, fake LLM)
+.venv\Scripts\python.exe -m pytest -q -m slow         # load test + headless detector regression
+.venv\Scripts\python.exe -m pytest -q -m live         # real provider smoke test (needs keys/Ollama)
+.venv\Scripts\python.exe -m pytest --cov=backend/ai   # coverage
+cd frontend; npm test                                 # vitest component tests
+cd frontend; npm run e2e                              # Playwright (starts API + Vite with the fake gateway)
+```
+
+### Migrations & packaging
+
+* New installs and dev: tables are created automatically (`create_all`). For managed databases use Alembic: `alembic upgrade head` (existing DB created by `create_all`: `alembic stamp 0001_baseline` first, then upgrade).
+* `docker compose up --build` (optional profiles: `pg`, `obs`, `local-llm`, `cloud`). Webcams are not available in containers: use MP4 upload or RTSP.
+
+### Known limitations
+
+* Face blur uses Haar cascades (misses profile / very small faces); set `REMOTE_VLM_ALLOWED=false` for strict privacy.
+* `X-Role` is a mock role check, not authentication; real JWT auth is a follow-up.
+* Approved rule changes only apply to the detector after monitoring is restarted; only `loiter_seconds` is wired from the UI today.
+* Alerts that fired while the server was down are not auto-triaged after restart (use the `rerun` endpoint).
+* `docker-compose.yml` and the Dockerfiles were not built in the development environment (Docker was unavailable there).
+
+> **E2E note (Windows):** the Playwright test itself finishes in a few seconds; on some Windows setups Playwright's own
+> web-server teardown can hang afterwards ("Timed out waiting for the teardown"). Use `npx playwright test --global-timeout=150000`
+> or stop the leftover `uvicorn`/`vite` processes if that happens. The E2E suite uses ports 8010/5183 and passes `--bypass-lock`
+> to Vite so it can run next to your own dev server.

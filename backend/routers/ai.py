@@ -45,8 +45,14 @@ def rerun_triage(alert_id: int, db: Session = Depends(get_db)):
 @router.get("/gateway/health")
 def gateway_health():
     from backend.ai.gateway import get_gateway
+    from backend.ai.vision import face_blur_available
 
-    return get_gateway().providers_status()
+    status = get_gateway().providers_status()
+    status["face_blur"] = {
+        "enabled": get_settings().FACE_BLUR_ENABLED,
+        "detector_available": face_blur_available(),
+    }
+    return status
 
 
 @router.post("/rag/reindex")
