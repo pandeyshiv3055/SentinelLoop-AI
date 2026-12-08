@@ -1,0 +1,33 @@
+# Python / Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Runtime SQLite & Model Weights
+yolo_alerts.db
+yolo_alerts.db-shm
+yolo_alerts.db-wal
+*.pt
+
+# Runtime Media Storage
+storage/clips/
+storage/uploads/
+storage/chroma/
+storage/outbox/
+storage/langgraph.db*
+storage/fontlist-*.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
