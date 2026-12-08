@@ -46,13 +46,14 @@ def db_session():
 @pytest.fixture(autouse=True)
 def _clean_tables(app_module):
     from backend.database import SessionLocal
-    from backend.models import AiAuditLog, AiTriage, Alert
+    from backend.models import AiAuditLog, AiTriage, Alert, WorkflowRun
 
     db = SessionLocal()
     try:
         db.query(Alert).delete()
         db.query(AiTriage).delete()
         db.query(AiAuditLog).delete()
+        db.query(WorkflowRun).delete()
         db.commit()
     finally:
         db.close()

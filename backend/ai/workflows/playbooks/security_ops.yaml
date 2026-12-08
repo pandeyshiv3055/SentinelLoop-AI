@@ -1,0 +1,30 @@
+name: security_ops
+version: 1
+description: Security operations playbook (approved incidents are ticketed and notified).
+workflows:
+  - on: alert_approved
+    severity_in: [HIGH, MEDIUM]
+    steps:
+      - id: summarize
+        action: llm_summary
+        continue_on_error: true
+      - id: notify
+        action: slack_webhook
+        channel: "#security"
+        continue_on_error: true
+      - id: ticket
+        action: create_ticket
+        system: jira
+        project: SEC
+        issue_type: Incident
+        continue_on_error: true
+      - id: evidence
+        action: evidence_pack
+        include: [thumbnail, clip, triage, audit]
+      - id: archive
+        action: archive_clip
+        continue_on_error: true
+  - on: alert_disapproved
+    steps:
+      - id: false_alarm_log
+        action: false_alarm_log
