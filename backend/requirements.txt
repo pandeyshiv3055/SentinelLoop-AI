@@ -15,3 +15,5 @@ langgraph>=0.2
 langgraph-checkpoint-sqlite>=2.0
 aiosqlite>=0.20
 langchain-core>=0.3
+chromadb>=1.0
+sentence-transformers>=3.0

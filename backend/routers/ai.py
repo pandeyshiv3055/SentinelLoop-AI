@@ -49,6 +49,23 @@ def gateway_health():
     return get_gateway().providers_status()
 
 
+@router.post("/rag/reindex")
+def rag_reindex():
+    _require_ai()
+    from backend.ai.rag.ingest import reindex
+
+    return {"chunks_indexed": reindex()}
+
+
+@router.get("/rag/search")
+def rag_search(q: str, rule_type: str = "RESTRICTED_ZONE_INTRUSION", k: int = 4):
+    _require_ai()
+    from backend.ai.rag.retriever import retrieve
+
+    alert = {"rule_type": rule_type, "summary": q}
+    return [c.model_dump() for c in retrieve(alert, k=max(1, min(k, 10)))]
+
+
 class SmokeRequest(BaseModel):
     alert_id: int
     prompt: Optional[str] = None
