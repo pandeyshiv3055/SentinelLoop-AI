@@ -1,23 +1,37 @@
-import { useRef, useState } from 'react';
-import { MessageSquare, Send, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Bot, Send, Sparkles, X } from 'lucide-react';
+
+const STARTER_PROMPTS = [
+  'Summarize pending incidents',
+  'Which camera has the highest false-alarm rate?',
+  'Propose loitering threshold 30s for shift change',
+];
 
 /**
- * Natural-language copilot. Read-only + proposals: it cannot approve alerts
- * or change rules (rule changes become proposals that a manager approves).
+ * Natural-language copilot slide-over. Read-only + proposals: it cannot approve
+ * alerts or change rules directly (rule changes become proposals for manager approval).
  */
-export default function CopilotDrawer({ apiBase }) {
-  const [open, setOpen] = useState(false);
+export default function CopilotDrawer({ apiBase, open = false, onClose }) {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [messages, setMessages] = useState([]);
   const endRef = useRef(null);
 
-  const send = async () => {
-    const text = input.trim();
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose?.();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  const sendMessage = async (overrideText) => {
+    const text = (overrideText ?? input).trim();
     if (!text || busy) return;
     const history = messages.map((m) => ({ role: m.role, content: m.content }));
     setMessages((prev) => [...prev, { role: 'user', content: text }]);
-    setInput('');
+    if (!overrideText) setInput('');
     setBusy(true);
     try {
       const res = await fetch(`${apiBase}/api/copilot/chat`, {
@@ -28,7 +42,10 @@ export default function CopilotDrawer({ apiBase }) {
       if (res.status === 503) {
         setMessages((prev) => [
           ...prev,
-          { role: 'assistant', content: 'AI features are disabled on this server (AI_ENABLED=false).' },
+          {
+            role: 'assistant',
+            content: 'AI Copilot is currently disabled on this server (AI_ENABLED=false).',
+          },
         ]);
       } else if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
@@ -36,61 +53,120 @@ export default function CopilotDrawer({ apiBase }) {
         const data = await res.json();
         setMessages((prev) => [
           ...prev,
-          { role: 'assistant', content: data.answer, tools: (data.tool_calls || []).map((c) => c.tool) },
+          {
+            role: 'assistant',
+            content: data.answer,
+            tools: (data.tool_calls || []).map((c) => c.tool),
+          },
         ]);
       }
     } catch {
-      setMessages((prev) => [...prev, { role: 'assistant', content: 'Copilot request failed.' }]);
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: 'assistant',
+          content: 'Unable to reach AI Copilot right now. Check that the backend server is running.',
+        },
+      ]);
     } finally {
       setBusy(false);
       setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
     }
   };
 
+  if (!open) return null;
+
   return (
-    <>
-      <button
-        type="button"
-        className="copilot-fab"
-        onClick={() => setOpen((v) => !v)}
-        aria-label="Toggle AI copilot"
+    <div className="drawer-backdrop" onClick={onClose} role="presentation">
+      <aside
+        className="copilot-sheet"
+        data-testid="copilot-drawer"
+        role="dialog"
+        aria-label="AI Copilot"
+        onClick={(e) => e.stopPropagation()}
       >
-        {open ? <X size={18} /> : <MessageSquare size={18} />}
-      </button>
-      {open && (
-        <div className="copilot-drawer" data-testid="copilot-drawer">
-          <div className="copilot-head">AI copilot <small>read-only · proposals need approval</small></div>
-          <div className="copilot-body">
-            {messages.length === 0 && (
-              <p className="copilot-hint">
-                Try: &ldquo;Summarize pending incidents&rdquo; or &ldquo;Propose loitering threshold 30s for shift change&rdquo;.
+        <div className="copilot-sheet-head">
+          <div className="copilot-title-group">
+            <div className="copilot-avatar">
+              <Bot size={16} />
+            </div>
+            <div>
+              <h2>AI Copilot</h2>
+              <p>Read-only assistant · rule changes require approval</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="icon-btn-sm"
+            onClick={onClose}
+            aria-label="Close AI Copilot"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="copilot-sheet-body">
+          {messages.length === 0 ? (
+            <div className="copilot-empty">
+              <Sparkles size={22} />
+              <h3>Ask about alerts, rules, or SOPs</h3>
+              <p>
+                Copilot can summarize pending incidents, inspect false-alarm drift, or draft a rule
+                change proposal for your approval.
               </p>
-            )}
-            {messages.map((m, i) => (
-              <div key={i} className={`copilot-msg copilot-${m.role}`}>
-                {m.content}
+              <div className="prompt-chips">
+                {STARTER_PROMPTS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    className="prompt-chip"
+                    onClick={() => sendMessage(prompt)}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            messages.map((m, i) => (
+              <div key={i} className={`copilot-bubble copilot-${m.role}`}>
+                <div className="copilot-text">{m.content}</div>
                 {m.tools && m.tools.length > 0 && (
-                  <div className="copilot-tools">tools: {m.tools.join(', ')}</div>
+                  <div className="copilot-tool-list">
+                    {m.tools.map((tool, idx) => (
+                      <span key={`${tool}-${idx}`} className="chip-subtle">
+                        {tool}
+                      </span>
+                    ))}
+                  </div>
                 )}
               </div>
-            ))}
-            {busy && <div className="copilot-msg copilot-assistant">Thinking…</div>}
-            <div ref={endRef} />
-          </div>
-          <div className="copilot-input-row">
-            <input
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && send()}
-              placeholder="Ask about alerts, rules, policies…"
-              disabled={busy}
-            />
-            <button type="button" onClick={send} disabled={busy} aria-label="Send">
-              <Send size={14} />
-            </button>
-          </div>
+            ))
+          )}
+          {busy && <div className="copilot-bubble copilot-assistant">Thinking…</div>}
+          <div ref={endRef} />
         </div>
-      )}
-    </>
+
+        <div className="copilot-sheet-footer">
+          <input
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && sendMessage()}
+            placeholder="Ask a question or propose a rule change…"
+            disabled={busy}
+            aria-label="Message AI Copilot"
+          />
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => sendMessage()}
+            disabled={busy || !input.trim()}
+            aria-label="Send message"
+          >
+            <Send size={14} />
+          </button>
+        </div>
+      </aside>
+    </div>
   );
 }

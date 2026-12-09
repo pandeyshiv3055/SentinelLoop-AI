@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Bot, ClipboardPaste, ShieldAlert } from 'lucide-react';
+import { Bot, ClipboardPaste, RefreshCw, ShieldAlert } from 'lucide-react';
 
 const RECOMMENDATION_LABELS = {
   LIKELY_FALSE_ALARM: 'Likely false alarm',
@@ -12,8 +12,17 @@ const RECOMMENDATION_LABELS = {
  * note textbox; the manager still has to press Approve / Disapprove.
  * Renders nothing when no triage exists (AI disabled or not ready yet).
  */
-export default function AiTriagePanel({ alertId, triage, apiBase, onUseNote, disabled }) {
+export default function AiTriagePanel({
+  alertId,
+  triage,
+  apiBase,
+  onUseNote,
+  disabled,
+  onRerun,
+  rerunning = false,
+}) {
   const [fetched, setFetched] = useState(null);
+  const [expandedCite, setExpandedCite] = useState(null);
 
   useEffect(() => {
     if (triage) return undefined;
@@ -54,21 +63,47 @@ export default function AiTriagePanel({ alertId, triage, apiBase, onUseNote, dis
       {data.rationale && <p className="ai-rationale">{data.rationale}</p>}
       {citations.length > 0 && (
         <ul className="ai-citations">
-          {citations.map((c) => (
-            <li key={`${c.doc_id}#${c.section}`} title={c.snippet}>
-              {c.doc_id} §{c.section}
-            </li>
-          ))}
+          {citations.map((c) => {
+            const key = `${c.doc_id}#${c.section}`;
+            const isOpen = expandedCite === key;
+            return (
+              <li key={key} title={c.snippet}>
+                <button
+                  type="button"
+                  className="cite-toggle"
+                  onClick={() => setExpandedCite(isOpen ? null : key)}
+                >
+                  {c.doc_id} §{c.section}
+                </button>
+                {isOpen && c.snippet && <p className="cite-snippet">{c.snippet}</p>}
+              </li>
+            );
+          })}
         </ul>
       )}
-      {data.drafted_manager_note && !disabled && (
-        <button
-          type="button"
-          className="ai-use-note"
-          onClick={() => onUseNote(data.drafted_manager_note)}
-        >
-          <ClipboardPaste size={13} /> Use AI note
-        </button>
+      {((data.drafted_manager_note && !disabled) || onRerun) && (
+        <div className="ai-triage-actions">
+          {data.drafted_manager_note && !disabled && (
+            <button
+              type="button"
+              className="ai-use-note"
+              onClick={() => onUseNote(data.drafted_manager_note)}
+            >
+              <ClipboardPaste size={13} /> Use AI note
+            </button>
+          )}
+          {onRerun && (
+            <button
+              type="button"
+              className="ai-use-note"
+              onClick={() => onRerun(alertId)}
+              disabled={rerunning}
+            >
+              <RefreshCw size={13} className={rerunning ? 'spin' : ''} />
+              {rerunning ? 'Queueing…' : 'Re-run AI'}
+            </button>
+          )}
+        </div>
       )}
       <p className="ai-disclaimer">AI-generated — verify before acting.</p>
     </div>
