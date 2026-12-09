@@ -2,12 +2,31 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 export function useAudioChime() {
   const [audioMuted, setAudioMuted] = useState(false);
+  const [snoozeUntil, setSnoozeUntil] = useState(null); // timestamp ms or null
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
   const audioCtxRef = useRef(null);
-  const audioMutedRef = useRef(audioMuted);
+  const silencedRef = useRef(false);
+
+  const isSnoozed = Boolean(snoozeUntil && snoozeUntil > nowMs);
+  const snoozeRemainingMin = isSnoozed ? Math.max(1, Math.ceil((snoozeUntil - nowMs) / 60000)) : 0;
+  const isSilenced = audioMuted || isSnoozed;
 
   useEffect(() => {
-    audioMutedRef.current = audioMuted;
-  }, [audioMuted]);
+    silencedRef.current = isSilenced;
+  }, [isSilenced]);
+
+  useEffect(() => {
+    if (!snoozeUntil) return undefined;
+    const timer = setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      if (current >= snoozeUntil) {
+        setSnoozeUntil(null);
+      }
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [snoozeUntil]);
 
   const unlockAudioContext = useCallback(() => {
     try {
@@ -26,7 +45,7 @@ export function useAudioChime() {
   }, []);
 
   const playChime = useCallback(() => {
-    if (audioMutedRef.current) return;
+    if (silencedRef.current) return;
     try {
       const ctx = unlockAudioContext();
       if (!ctx) return;
@@ -53,8 +72,36 @@ export function useAudioChime() {
 
   const toggleMute = useCallback(() => {
     unlockAudioContext();
+    setSnoozeUntil(null);
     setAudioMuted((prev) => !prev);
   }, [unlockAudioContext]);
 
-  return { audioMuted, toggleMute, unlockAudioContext, playChime };
+  const snoozeForMinutes = useCallback(
+    (minutes) => {
+      unlockAudioContext();
+      setAudioMuted(false);
+      const target = Date.now() + minutes * 60 * 1000;
+      setNowMs(Date.now());
+      setSnoozeUntil(target);
+    },
+    [unlockAudioContext]
+  );
+
+  const clearSilence = useCallback(() => {
+    unlockAudioContext();
+    setAudioMuted(false);
+    setSnoozeUntil(null);
+  }, [unlockAudioContext]);
+
+  return {
+    audioMuted,
+    isSnoozed,
+    isSilenced,
+    snoozeRemainingMin,
+    toggleMute,
+    snoozeForMinutes,
+    clearSilence,
+    unlockAudioContext,
+    playChime,
+  };
 }

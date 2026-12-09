@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Bot, Send, Sparkles, X } from 'lucide-react';
+import { formatRuleLabel } from '../utils/formatters';
 
-const STARTER_PROMPTS = [
+const DEFAULT_STARTERS = [
   'Summarize pending incidents',
   'Which camera has the highest false-alarm rate?',
   'Propose loitering threshold 30s for shift change',
@@ -10,8 +11,15 @@ const STARTER_PROMPTS = [
 /**
  * Natural-language copilot slide-over. Read-only + proposals: it cannot approve
  * alerts or change rules directly (rule changes become proposals for manager approval).
+ * Supports optional `contextAlert` so users can ask Copilot directly about a specific incident.
  */
-export default function CopilotDrawer({ apiBase, open = false, onClose }) {
+export default function CopilotDrawer({
+  apiBase,
+  open = false,
+  onClose,
+  contextAlert = null,
+  onClearContext,
+}) {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [messages, setMessages] = useState([]);
@@ -26,10 +34,23 @@ export default function CopilotDrawer({ apiBase, open = false, onClose }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  const starterPrompts = contextAlert
+    ? [
+        `Explain Alert #${contextAlert.id} (${formatRuleLabel(contextAlert.rule_type)}) and whether it should be escalated`,
+        `Draft a concise manager review note for Alert #${contextAlert.id}`,
+        `Which SOP rules apply to Alert #${contextAlert.id}?`,
+      ]
+    : DEFAULT_STARTERS;
+
   const sendMessage = async (overrideText) => {
     const text = (overrideText ?? input).trim();
     if (!text || busy) return;
     const history = messages.map((m) => ({ role: m.role, content: m.content }));
+    const promptWithContext =
+      contextAlert && !text.includes(`#${contextAlert.id}`)
+        ? `[Context: Alert #${contextAlert.id}, ${contextAlert.rule_type}, severity ${contextAlert.severity}, summary: "${contextAlert.summary}"]\n${text}`
+        : text;
+
     setMessages((prev) => [...prev, { role: 'user', content: text }]);
     if (!overrideText) setInput('');
     setBusy(true);
@@ -37,7 +58,7 @@ export default function CopilotDrawer({ apiBase, open = false, onClose }) {
       const res = await fetch(`${apiBase}/api/copilot/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: text, history }),
+        body: JSON.stringify({ message: promptWithContext, history }),
       });
       if (res.status === 503) {
         setMessages((prev) => [
@@ -70,7 +91,7 @@ export default function CopilotDrawer({ apiBase, open = false, onClose }) {
       ]);
     } finally {
       setBusy(false);
-      setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
+      setTimeout(() => endRef.current?.scrollIntoView?.({ behavior: 'smooth' }), 50);
     }
   };
 
@@ -105,17 +126,43 @@ export default function CopilotDrawer({ apiBase, open = false, onClose }) {
           </button>
         </div>
 
+        {contextAlert && (
+          <div className="copilot-context-bar">
+            <div className="copilot-context-copy">
+              <span className="copilot-context-label">Focused incident</span>
+              <strong>
+                Alert #{contextAlert.id} · {formatRuleLabel(contextAlert.rule_type)}
+              </strong>
+            </div>
+            {onClearContext && (
+              <button
+                type="button"
+                className="icon-btn-sm"
+                onClick={onClearContext}
+                title="Clear incident context"
+                aria-label="Clear incident context"
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="copilot-sheet-body">
           {messages.length === 0 ? (
             <div className="copilot-empty">
               <Sparkles size={22} />
-              <h3>Ask about alerts, rules, or SOPs</h3>
+              <h3>
+                {contextAlert
+                  ? `Ask about Alert #${contextAlert.id}`
+                  : 'Ask about alerts, rules, or SOPs'}
+              </h3>
               <p>
                 Copilot can summarize pending incidents, inspect false-alarm drift, or draft a rule
                 change proposal for your approval.
               </p>
               <div className="prompt-chips">
-                {STARTER_PROMPTS.map((prompt) => (
+                {starterPrompts.map((prompt) => (
                   <button
                     key={prompt}
                     type="button"
@@ -152,7 +199,11 @@ export default function CopilotDrawer({ apiBase, open = false, onClose }) {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && sendMessage()}
-            placeholder="Ask a question or propose a rule change…"
+            placeholder={
+              contextAlert
+                ? `Ask about Alert #${contextAlert.id}…`
+                : 'Ask a question or propose a rule change…'
+            }
             disabled={busy}
             aria-label="Message AI Copilot"
           />

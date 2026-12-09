@@ -9,6 +9,7 @@ import { useAlerts } from './hooks/useAlerts';
 import Sidebar from './components/layout/Sidebar';
 import Topbar from './components/layout/Topbar';
 import ToastBanner from './components/common/ToastBanner';
+import CommandPalette from './components/common/CommandPalette';
 import LiveMonitorPage from './pages/LiveMonitorPage';
 import IncidentsPage from './pages/IncidentsPage';
 import PlaybooksRulesPage from './pages/PlaybooksRulesPage';
@@ -17,7 +18,16 @@ import CopilotDrawer from './components/CopilotDrawer';
 
 export default function App() {
   const { theme, toggleTheme } = useTheme();
-  const { audioMuted, toggleMute, unlockAudioContext, playChime } = useAudioChime();
+  const {
+    audioMuted,
+    isSnoozed,
+    snoozeRemainingMin,
+    toggleMute,
+    snoozeForMinutes,
+    clearSilence,
+    unlockAudioContext,
+    playChime,
+  } = useAudioChime();
 
   const [activeTab, setActiveTab] = useState('monitor');
   const [selectedIncidentId, setSelectedIncidentId] = useState(null);
@@ -30,6 +40,8 @@ export default function App() {
     }
   });
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const [copilotContextAlert, setCopilotContextAlert] = useState(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
   const toggleSidebar = useCallback(() => {
     if (typeof window !== 'undefined' && window.innerWidth <= 900) {
@@ -46,7 +58,9 @@ export default function App() {
       return next;
     });
   }, []);
+
   const [filterStatus, setFilterStatus] = useState('PENDING');
+  const [reviewQueueOpen, setReviewQueueOpen] = useState(false);
   const [highlightedAlertId, setHighlightedAlertId] = useState(null);
   const [toastAlert, setToastAlert] = useState(null);
 
@@ -57,6 +71,18 @@ export default function App() {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
+  }, []);
+
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   const handleNewAlert = useCallback(
@@ -86,18 +112,35 @@ export default function App() {
     if (!alertObj) return;
     setActiveTab('monitor');
     setFilterStatus('PENDING');
+    setReviewQueueOpen(true);
     setHighlightedAlertId(alertObj.id);
     setToastAlert(null);
     setTimeout(() => {
       const el = cardRefs.current[alertObj.id];
       if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        el.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
       }
     }, 80);
     setTimeout(() => {
       setHighlightedAlertId((curr) => (curr === alertObj.id ? null : curr));
     }, 3500);
   }, []);
+
+  const handleAskCopilotAboutAlert = useCallback((alertObj) => {
+    setCopilotContextAlert(alertObj);
+    setCopilotOpen(true);
+  }, []);
+
+  const handleQuickStartStop = useCallback(() => {
+    if (stream.streamStatus.running) {
+      stream.stop();
+    } else {
+      stream.start({
+        source: stream.streamStatus.source || '0',
+        loiterSeconds: stream.rules?.loiter_seconds || 10,
+      });
+    }
+  }, [stream]);
 
   return (
     <div className="app-layout">
@@ -118,13 +161,18 @@ export default function App() {
           streamRunning={stream.streamStatus.running}
           fps={stream.streamStatus.fps}
           audioMuted={audioMuted}
+          isSnoozed={isSnoozed}
+          snoozeRemainingMin={snoozeRemainingMin}
           onToggleMute={toggleMute}
+          onSnoozeForMinutes={snoozeForMinutes}
+          onClearSilence={clearSilence}
           theme={theme}
           onToggleTheme={toggleTheme}
           copilotOpen={copilotOpen}
           onToggleCopilot={() => setCopilotOpen((v) => !v)}
           sidebarCollapsed={sidebarCollapsed}
           onToggleSidebar={toggleSidebar}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         />
 
         <ToastBanner
@@ -142,6 +190,8 @@ export default function App() {
               onFilterChange={setFilterStatus}
               highlightedAlertId={highlightedAlertId}
               cardRefs={cardRefs}
+              reviewQueueOpen={reviewQueueOpen}
+              onToggleReviewQueue={() => setReviewQueueOpen((v) => !v)}
               onInspectAlert={(alertObj) => {
                 setSelectedIncidentId(alertObj?.id ?? null);
                 setActiveTab('incidents');
@@ -154,6 +204,8 @@ export default function App() {
             <IncidentsPage
               alertsState={alertsState}
               initialSelectedId={selectedIncidentId}
+              onAskCopilot={handleAskCopilotAboutAlert}
+              onJumpToLive={() => setActiveTab('monitor')}
             />
           )}
 
@@ -172,6 +224,24 @@ export default function App() {
         apiBase={API_BASE}
         open={copilotOpen}
         onClose={() => setCopilotOpen(false)}
+        contextAlert={copilotContextAlert}
+        onClearContext={() => setCopilotContextAlert(null)}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        alerts={alertsState.alerts}
+        theme={theme}
+        streamRunning={stream.streamStatus.running}
+        onNavigate={setActiveTab}
+        onSelectAlert={(a) => {
+          setSelectedIncidentId(a.id);
+          setActiveTab('incidents');
+        }}
+        onToggleTheme={toggleTheme}
+        onToggleCopilot={() => setCopilotOpen(true)}
+        onStartStopStream={handleQuickStartStop}
       />
     </div>
   );

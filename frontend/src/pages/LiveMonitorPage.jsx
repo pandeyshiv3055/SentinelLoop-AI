@@ -1,32 +1,37 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  Bell,
   Camera,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FileVideo,
+  PanelRightClose,
+  PanelRightOpen,
   Pentagon,
   Play,
   Radio,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
-  SlidersHorizontal,
   Square,
+  Trash2,
+  Undo2,
   Upload,
   Video,
+  X,
 } from 'lucide-react';
 import { API_BASE } from '../api/client';
 import AlertCard from '../components/incidents/AlertCard';
 import ZoneEditorOverlay from '../components/monitor/ZoneEditorOverlay';
+import { ZONE_PRESETS } from '../utils/zonePresets';
 
-const INITIAL_VISIBLE = 15;
-const FALLBACK_ZONE = [
-  [0.55, 0.25],
-  [0.92, 0.25],
-  [0.92, 0.85],
-  [0.55, 0.85],
-];
+const INITIAL_VISIBLE = 12;
+const FALLBACK_ZONE = ZONE_PRESETS.right.points;
 
 export default function LiveMonitorPage({
   stream,
@@ -35,6 +40,8 @@ export default function LiveMonitorPage({
   onFilterChange,
   highlightedAlertId,
   cardRefs,
+  reviewQueueOpen,
+  onToggleReviewQueue,
   onInspectAlert,
   onOpenIncidents,
 }) {
@@ -44,11 +51,30 @@ export default function LiveMonitorPage({
   const [loiterSeconds, setLoiterSeconds] = useState(
     () => Number(stream.rules?.loiter_seconds) || 10
   );
-  const [configOpen, setConfigOpen] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(true);
+  const [localQueueOpen, setLocalQueueOpen] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE);
+  const reviewDockRef = useRef(null);
 
-  // Interactive Frigate-style Restricted Zone Editor
+  const isQueueOpen =
+    typeof reviewQueueOpen === 'boolean' ? reviewQueueOpen : localQueueOpen;
+
+  const handleToggleQueue = () => {
+    const nextOpen = !isQueueOpen;
+    if (onToggleReviewQueue) {
+      onToggleReviewQueue();
+    } else {
+      setLocalQueueOpen(nextOpen);
+    }
+    if (nextOpen) {
+      setTimeout(() => {
+        reviewDockRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    }
+  };
+
+  // Interactive Restricted Zone Editor state (controls live in right-side Camera Settings)
   const [zoneEditing, setZoneEditing] = useState(false);
   const [customZone, setCustomZone] = useState(null);
   const [draftZone, setDraftZone] = useState(FALLBACK_ZONE);
@@ -118,28 +144,29 @@ export default function LiveMonitorPage({
   const handleStart = async (overrideZone = customZone) => {
     if (sourceTab === 'upload' && !uploadedFile.path) {
       setStreamError('Choose or drop a video file before starting monitoring.');
+      setSettingsOpen(true);
       return;
     }
     if (sourceTab === 'rtsp' && !rtspUrl.trim()) {
       setStreamError('Enter a valid RTSP stream URL before starting monitoring.');
+      setSettingsOpen(true);
       return;
     }
-    const ok = await start({
+    await start({
       source: activeSourceValue,
       loiterSeconds,
       restrictedZone: overrideZone,
     });
-    if (ok) {
-      setConfigOpen(false);
-    }
   };
 
-  const openZoneEditor = () => {
+  const enterZoneEditor = () => {
     setDraftZone(customZone || defaultZone);
     setZoneEditing(true);
+    setSettingsOpen(true);
   };
 
   const handleApplyZone = async (points) => {
+    if (!Array.isArray(points) || points.length < 3) return;
     setCustomZone(points);
     setZoneEditing(false);
     if (streamStatus.running) {
@@ -147,383 +174,591 @@ export default function LiveMonitorPage({
     }
   };
 
+  const handlePresetClick = (presetPoints) => {
+    setDraftZone(presetPoints);
+    if (!zoneEditing) {
+      setZoneEditing(true);
+    }
+  };
+
   const combinedError = streamError || alertError;
+  const isFeedLive = feedMounted && (streamStatus.running || streamStatus.error);
 
   return (
-    <div className="frigate-monitor-grid">
-      {/* Left: Video-First Camera Canvas */}
-      <section className="card monitor-main">
-        <div className="camera-bar">
-          <div className="camera-bar-left">
-            <span className={`live-chip ${streamStatus.running ? 'live' : ''}`}>
-              <span className="live-chip-dot" />
-              {streamStatus.running ? 'LIVE' : 'STANDBY'}
-            </span>
-            <h2>Primary Camera</h2>
-            <span className="card-meta tabular-nums">
-              {streamStatus.running
-                ? `${Number(streamStatus.fps || 0).toFixed(1)} fps · ${streamStatus.active_tracks} tracked`
-                : 'Select source to begin'}
-            </span>
-          </div>
-
-          <div className="camera-bar-actions">
-            <button
-              type="button"
-              className={`btn btn-secondary ${zoneEditing ? 'btn-active-outline' : ''}`}
-              onClick={() => (zoneEditing ? setZoneEditing(false) : openZoneEditor())}
-              title="Draw or reshape the restricted zone directly over the video"
-            >
-              <Pentagon size={15} />
-              {zoneEditing ? 'Close Zone Editor' : customZone ? 'Zone (Custom)' : 'Edit Zone'}
-            </button>
-
-            <button
-              type="button"
-              className={`btn btn-secondary ${configOpen ? 'btn-active-outline' : ''}`}
-              onClick={() => setConfigOpen((v) => !v)}
-              aria-expanded={configOpen}
-            >
-              <SlidersHorizontal size={15} />
-              Source
-            </button>
-
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => handleStart()}
-              disabled={streamActionBusy || uploading}
-            >
-              <Play size={15} />
-              {streamStatus.running ? 'Restart Monitoring' : 'Start Monitoring'}
-            </button>
-
-            <button
-              type="button"
-              className="btn btn-stop"
-              onClick={stop}
-              disabled={(!streamStatus.running && !streamStatus.error) || streamActionBusy}
-            >
-              <Square size={14} />
-              Stop
-            </button>
-          </div>
-        </div>
-
-        <div className="card-body monitor-body">
-          {/* Collapsible Source & Threshold Strip */}
-          {configOpen && (
-            <div className="source-drawer">
-              <div className="source-bar">
-                <div className="segmented-tabs" role="tablist" aria-label="Video source">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={sourceTab === 'webcam'}
-                    className={`seg-tab ${sourceTab === 'webcam' ? 'active' : ''}`}
-                    onClick={() => setSourceTab('webcam')}
-                  >
-                    <Camera size={15} />
-                    Camera
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={sourceTab === 'upload'}
-                    className={`seg-tab ${sourceTab === 'upload' ? 'active' : ''}`}
-                    onClick={() => setSourceTab('upload')}
-                  >
-                    <Upload size={15} />
-                    Upload Video
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={sourceTab === 'rtsp'}
-                    className={`seg-tab ${sourceTab === 'rtsp' ? 'active' : ''}`}
-                    onClick={() => setSourceTab('rtsp')}
-                  >
-                    <Radio size={15} />
-                    RTSP Stream
-                  </button>
-                </div>
-
-                <div className="threshold-inline">
-                  <label htmlFor="loiter-slider">Loitering threshold</label>
-                  <input
-                    id="loiter-slider"
-                    type="range"
-                    min="3"
-                    max="60"
-                    step="1"
-                    value={loiterSeconds}
-                    onChange={(e) => setLoiterSeconds(Number(e.target.value))}
-                  />
-                  <div className="threshold-value-wrap">
-                    <input
-                      type="number"
-                      min="1"
-                      max="600"
-                      className="threshold-num tabular-nums"
-                      value={loiterSeconds}
-                      onChange={(e) =>
-                        setLoiterSeconds(Math.max(1, Number(e.target.value) || 10))
-                      }
-                      aria-label="Loitering threshold in seconds"
-                    />
-                    <span className="unit-text">sec</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="source-config">
-                {sourceTab === 'webcam' && (
-                  <div className="inline-field">
-                    <label htmlFor="webcam-select">Camera device</label>
-                    <select
-                      id="webcam-select"
-                      className="field-control"
-                      value={webcamIndex}
-                      onChange={(e) => setWebcamIndex(e.target.value)}
-                    >
-                      <option value="0">Primary camera (Camera 0)</option>
-                      <option value="1">Secondary camera (Camera 1)</option>
-                      <option value="2">External / virtual camera (Camera 2)</option>
-                    </select>
-                  </div>
-                )}
-
-                {sourceTab === 'upload' && (
-                  <div
-                    className={`dropzone ${dragActive ? 'drag-active' : ''}`}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDragActive(true);
-                    }}
-                    onDragLeave={() => setDragActive(false)}
-                    onDrop={handleDrop}
-                  >
-                    <label className="btn btn-secondary upload-label">
-                      <Upload size={15} />
-                      {uploading ? 'Uploading video…' : 'Choose video file'}
-                      <input
-                        type="file"
-                        accept="video/mp4,video/webm,video/quicktime,video/x-msvideo,.mp4"
-                        onChange={(e) => {
-                          handleFileSelected(e.target.files?.[0]);
-                          e.target.value = '';
-                        }}
-                        disabled={uploading}
-                      />
-                    </label>
-                    {uploadedFile.path ? (
-                      <span className="uploaded-pill">
-                        <FileVideo size={14} />
-                        Ready: <strong>{uploadedFile.name}</strong>
-                      </span>
-                    ) : (
-                      <span className="dropzone-hint">
-                        Drag and drop an MP4 or MOV recording here to inspect detection rules
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                {sourceTab === 'rtsp' && (
-                  <div className="inline-field">
-                    <label htmlFor="rtsp-input">Stream URL</label>
-                    <input
-                      id="rtsp-input"
-                      type="text"
-                      className="field-control"
-                      placeholder="rtsp://username:password@camera-ip:554/stream1"
-                      value={rtspUrl}
-                      onChange={(e) => setRtspUrl(e.target.value)}
-                    />
-                  </div>
-                )}
-              </div>
+    <div className={`monitor-workspace ${settingsOpen ? 'with-settings' : 'full-width'}`}>
+      {/* MAIN COLUMN: Full-Width Primary Camera + Collapsible Review Queue Below */}
+      <div className="monitor-primary-col">
+        <section className="card camera-stage-card">
+          <div className="camera-bar">
+            <div className="camera-bar-left">
+              <span className={`live-chip ${streamStatus.running ? 'live' : ''}`}>
+                <span className="live-chip-dot" />
+                {streamStatus.running ? 'LIVE' : 'STANDBY'}
+              </span>
+              <h2>Primary Camera</h2>
+              <span className="card-meta tabular-nums">
+                {streamStatus.running
+                  ? `${Number(streamStatus.fps || 0).toFixed(1)} fps · ${streamStatus.active_tracks} tracked`
+                  : zoneEditing
+                    ? 'Editing restricted zone'
+                    : 'Ready to connect'}
+              </span>
             </div>
-          )}
+
+            <div className="camera-bar-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => handleStart()}
+                disabled={streamActionBusy || uploading}
+              >
+                <Play size={15} />
+                {streamStatus.running ? 'Restart Monitoring' : 'Start Monitoring'}
+              </button>
+
+              <button
+                type="button"
+                className="btn btn-stop"
+                onClick={stop}
+                disabled={(!streamStatus.running && !streamStatus.error) || streamActionBusy}
+              >
+                <Square size={14} />
+                Stop
+              </button>
+
+              <button
+                type="button"
+                className={`btn btn-secondary ${settingsOpen ? 'btn-active-outline' : ''}`}
+                onClick={() => setSettingsOpen((v) => !v)}
+                aria-expanded={settingsOpen}
+                aria-label={settingsOpen ? 'Hide camera settings' : 'Show camera settings'}
+                title={settingsOpen ? 'Hide camera settings for full-width view' : 'Show camera settings'}
+              >
+                {settingsOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+                <span>Settings</span>
+              </button>
+            </div>
+          </div>
 
           {combinedError && (
-            <div className="banner-error" role="alert">
-              <AlertTriangle size={16} />
-              <span>{combinedError}</span>
+            <div className="stage-error-wrap">
+              <div className="banner-error" role="alert">
+                <AlertTriangle size={16} />
+                <span>{combinedError}</span>
+              </div>
             </div>
           )}
 
-          {/* Cinema Video Viewport + Interactive Zone Editor Overlay */}
-          <div className="viewport frigate-viewport">
-            {feedMounted && (streamStatus.running || streamStatus.error) ? (
-              <>
-                <img
-                  key={streamSession}
-                  className="viewport-img"
-                  src={`${API_BASE}/api/stream/feed?session=${streamSession}`}
-                  alt="SentinelLoop live detection feed"
-                />
-                {streamStatus.running && !zoneEditing && (
-                  <div className="viewport-hud tabular-nums">
-                    <Activity size={14} />
-                    <span>
-                      {Number(streamStatus.fps || 0).toFixed(1)} fps · {streamStatus.active_tracks}{' '}
-                      tracked
-                    </span>
+          {/* Full-Focus 16:9 Video Viewport */}
+          <div className="stage-viewport-wrap">
+            <div className="viewport frigate-viewport">
+              {isFeedLive ? (
+                <>
+                  <img
+                    key={streamSession}
+                    className="viewport-img"
+                    src={`${API_BASE}/api/stream/feed?session=${streamSession}`}
+                    alt="SentinelLoop live detection feed"
+                  />
+                  {streamStatus.running && !zoneEditing && (
+                    <div className="viewport-hud tabular-nums">
+                      <Activity size={14} />
+                      <span>
+                        {Number(streamStatus.fps || 0).toFixed(1)} fps ·{' '}
+                        {streamStatus.active_tracks} tracked
+                      </span>
+                    </div>
+                  )}
+                </>
+              ) : !zoneEditing ? (
+                <div className="viewport-empty setup-card">
+                  <div className="viewport-empty-icon">
+                    <Video size={24} />
                   </div>
-                )}
-              </>
-            ) : (
-              <div className="viewport-empty">
-                <div className="viewport-empty-icon">
-                  <Video size={26} />
+                  <h3>Ready to monitor</h3>
+                  <p className="setup-sub">
+                    Follow these quick steps to launch live anomaly detection:
+                  </p>
+                  <div className="setup-steps" aria-label="Quick start checklist">
+                    <button
+                      type="button"
+                      className={`setup-step ${
+                        sourceTab !== 'upload' || Boolean(uploadedFile.path) ? 'done' : ''
+                      }`}
+                      onClick={() => setSettingsOpen(true)}
+                    >
+                      <span className="step-num">
+                        {sourceTab !== 'upload' || Boolean(uploadedFile.path) ? (
+                          <Check size={12} />
+                        ) : (
+                          '1'
+                        )}
+                      </span>
+                      <span className="step-text">
+                        {sourceTab === 'webcam'
+                          ? `Source: Camera ${webcamIndex}`
+                          : sourceTab === 'upload'
+                            ? uploadedFile.name
+                              ? `Video: ${uploadedFile.name}`
+                              : 'Upload an MP4 recording'
+                            : 'RTSP stream configured'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`setup-step ${customZone ? 'done' : ''}`}
+                      onClick={enterZoneEditor}
+                    >
+                      <span className="step-num">{customZone ? <Check size={12} /> : '2'}</span>
+                      <span className="step-text">
+                        {customZone ? 'Custom Restricted Zone set' : 'Review or draw Restricted Zone'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="setup-step action"
+                      onClick={() => handleStart()}
+                      disabled={streamActionBusy || uploading}
+                    >
+                      <span className="step-num">
+                        <Play size={11} />
+                      </span>
+                      <span className="step-text">Start live monitoring</span>
+                    </button>
+                  </div>
                 </div>
-                <h3>Camera standby</h3>
-                <p>
-                  Choose a camera, upload a clip, or enter an RTSP URL, then click{' '}
-                  <strong>Start Monitoring</strong>. Use <strong>Edit Zone</strong> anytime to draw
-                  your restricted area directly over the frame.
-                </p>
-              </div>
-            )}
+              ) : null}
 
-            {zoneEditing && (
-              <ZoneEditorOverlay
-                points={draftZone}
-                defaultPoints={defaultZone}
-                onChange={setDraftZone}
-                onApply={handleApplyZone}
-                onCancel={() => setZoneEditing(false)}
-              />
-            )}
-          </div>
-
-          {/* Compact Frigate-Style Rule Telemetry Strip */}
-          <div className="rule-pills-bar">
-            <span className="rule-pills-label">
-              <ShieldCheck size={14} />
-              Active rules
-            </span>
-            <div className="rule-pill-chips tabular-nums">
-              <span className="rule-chip">
-                <span className="dot high" />
-                Restricted zone · {rules.zone_consecutive_frames} frames
-                {customZone ? ' (custom)' : ''}
-              </span>
-              <span className="rule-chip">
-                <span className="dot medium" />
-                Loitering · &gt;{loiterSeconds}s
-              </span>
-              <span className="rule-chip">
-                <span className="dot high" />
-                Unattended bag · &gt;{rules.unattended_seconds}s
-              </span>
-              <span className="rule-chip muted">
-                Cooldown {rules.cooldown_seconds}s · 10s clip
-              </span>
+              {zoneEditing && (
+                <ZoneEditorOverlay
+                  points={draftZone}
+                  onChange={setDraftZone}
+                  showGrid={!isFeedLive}
+                />
+              )}
             </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      {/* Right: Frigate-Style Live Review Dock */}
-      <aside className="card monitor-queue">
-        <div className="card-header">
-          <div className="card-title-group">
-            <h2>Review Queue</h2>
-            <span className="card-meta tabular-nums">{counts.PENDING} pending</span>
-          </div>
-          <div className="queue-header-actions">
+        {/* COLLAPSIBLE REVIEW QUEUE DOCKED BELOW CAMERA */}
+        <section
+          ref={reviewDockRef}
+          className={`card review-dock ${isQueueOpen ? 'open' : ''}`}
+          aria-label="Review Queue"
+        >
+          <div className="review-dock-header">
             <button
               type="button"
-              className="btn-ghost-sm"
-              onClick={onOpenIncidents}
-              title="Open timeline and full incidents inbox"
+              className="review-dock-toggle"
+              onClick={handleToggleQueue}
+              aria-expanded={isQueueOpen}
             >
-              Timeline
-              <ArrowUpRight size={14} />
+              <Bell size={16} />
+              <span className="review-dock-title">Review Queue</span>
+              <span
+                className={`dock-count-pill tabular-nums ${counts.PENDING > 0 ? 'has-pending' : ''}`}
+              >
+                {counts.PENDING} pending
+              </span>
+              <span className="dock-summary-meta tabular-nums">
+                {counts.APPROVED} verified · {counts.DISAPPROVED} dismissed · {counts.ALL} total
+              </span>
+              <span className="dock-chevron">
+                {isQueueOpen ? (
+                  <>
+                    Collapse <ChevronUp size={15} />
+                  </>
+                ) : (
+                  <>
+                    Expand <ChevronDown size={15} />
+                  </>
+                )}
+              </span>
             </button>
+
+            <div className="queue-header-actions">
+              <button
+                type="button"
+                className="btn-ghost-sm"
+                onClick={onOpenIncidents}
+                title="Open timeline and full incidents inbox"
+              >
+                Timeline
+                <ArrowUpRight size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn-sm"
+                onClick={refreshAlerts}
+                title="Refresh queue"
+                aria-label="Refresh queue"
+              >
+                <RefreshCw size={14} />
+              </button>
+            </div>
+          </div>
+
+          {isQueueOpen && (
+            <div className="review-dock-body">
+              <div className="filter-bar dock-filter-bar" role="tablist" aria-label="Filter alerts by status">
+                {[
+                  { key: 'PENDING', label: 'Alerts' },
+                  { key: 'APPROVED', label: 'Verified' },
+                  { key: 'DISAPPROVED', label: 'Dismissed' },
+                  { key: 'ALL', label: 'All' },
+                ].map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={filterStatus === tab.key}
+                    className={`filter-pill ${filterStatus === tab.key ? 'active' : ''}`}
+                    onClick={() => {
+                      onFilterChange(tab.key);
+                      setVisibleLimit(INITIAL_VISIBLE);
+                    }}
+                  >
+                    <span>{tab.label}</span>
+                    <span className="filter-count tabular-nums">{counts[tab.key]}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="dock-cards-wrap">
+                {filteredAlerts.length === 0 ? (
+                  <div className="empty-state">
+                    <CheckCircle2 size={28} />
+                    <h3>
+                      No {filterStatus === 'ALL' ? '' : filterStatus.toLowerCase()} alerts
+                    </h3>
+                    <p>
+                      {filterStatus === 'PENDING'
+                        ? 'Everything is reviewed. New detections will appear here automatically.'
+                        : 'No recorded alerts match this filter yet.'}
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="dock-cards-grid">
+                      {visibleAlerts.map((alert) => (
+                        <AlertCard
+                          key={alert.id}
+                          alert={alert}
+                          triage={aiTriage[alert.id]}
+                          noteValue={noteDrafts[alert.id]}
+                          onNoteChange={setNoteDraft}
+                          onDecide={submitDecision}
+                          onInspect={onInspectAlert}
+                          busy={Boolean(reviewingIds[alert.id])}
+                          highlighted={highlightedAlertId === alert.id}
+                          cardRef={(el) => {
+                            if (el) cardRefs.current[alert.id] = el;
+                          }}
+                        />
+                      ))}
+                    </div>
+
+                    {filteredAlerts.length > visibleLimit && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-full"
+                        onClick={() => setVisibleLimit((c) => c + INITIAL_VISIBLE)}
+                      >
+                        Show more ({filteredAlerts.length - visibleLimit} remaining)
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* RIGHT COLUMN: Collapsible Camera Settings Panel */}
+      {settingsOpen && (
+        <aside className="card camera-settings-panel" aria-label="Camera settings">
+          <div className="card-header">
+            <div className="card-title-group">
+              <h2>Camera Settings</h2>
+            </div>
             <button
               type="button"
               className="icon-btn-sm"
-              onClick={refreshAlerts}
-              title="Refresh queue"
-              aria-label="Refresh queue"
+              onClick={() => setSettingsOpen(false)}
+              title="Collapse camera settings"
+              aria-label="Collapse camera settings"
             >
-              <RefreshCw size={14} />
+              <X size={14} />
             </button>
           </div>
-        </div>
 
-        <div className="filter-bar" role="tablist" aria-label="Filter alerts by status">
-          {[
-            { key: 'PENDING', label: 'Alerts' },
-            { key: 'APPROVED', label: 'Verified' },
-            { key: 'DISAPPROVED', label: 'Dismissed' },
-            { key: 'ALL', label: 'All' },
-          ].map((tab) => (
-            <button
-              key={tab.key}
-              type="button"
-              role="tab"
-              aria-selected={filterStatus === tab.key}
-              className={`filter-pill ${filterStatus === tab.key ? 'active' : ''}`}
-              onClick={() => {
-                onFilterChange(tab.key);
-                setVisibleLimit(INITIAL_VISIBLE);
-              }}
-            >
-              <span>{tab.label}</span>
-              <span className="filter-count tabular-nums">{counts[tab.key]}</span>
-            </button>
-          ))}
-        </div>
+          <div className="settings-panel-body">
+            {/* 1. Video Source */}
+            <div className="settings-section">
+              <h3 className="settings-section-title">Video source</h3>
+              <div className="segmented-tabs settings-source-tabs" role="tablist" aria-label="Video source">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sourceTab === 'webcam'}
+                  className={`seg-tab ${sourceTab === 'webcam' ? 'active' : ''}`}
+                  onClick={() => setSourceTab('webcam')}
+                >
+                  <Camera size={14} />
+                  Camera
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sourceTab === 'upload'}
+                  className={`seg-tab ${sourceTab === 'upload' ? 'active' : ''}`}
+                  onClick={() => setSourceTab('upload')}
+                >
+                  <Upload size={14} />
+                  Upload
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sourceTab === 'rtsp'}
+                  className={`seg-tab ${sourceTab === 'rtsp' ? 'active' : ''}`}
+                  onClick={() => setSourceTab('rtsp')}
+                >
+                  <Radio size={14} />
+                  RTSP
+                </button>
+              </div>
 
-        <div className="queue-scroll">
-          {filteredAlerts.length === 0 ? (
-            <div className="empty-state">
-              <CheckCircle2 size={28} />
-              <h3>
-                No {filterStatus === 'ALL' ? '' : filterStatus.toLowerCase()} alerts
-              </h3>
-              <p>
-                {filterStatus === 'PENDING'
-                  ? 'Everything is reviewed. New detections will appear here live.'
-                  : 'No recorded alerts match this filter yet.'}
-              </p>
-            </div>
-          ) : (
-            <>
-              {visibleAlerts.map((alert) => (
-                <AlertCard
-                  key={alert.id}
-                  alert={alert}
-                  triage={aiTriage[alert.id]}
-                  noteValue={noteDrafts[alert.id]}
-                  onNoteChange={setNoteDraft}
-                  onDecide={submitDecision}
-                  onInspect={onInspectAlert}
-                  busy={Boolean(reviewingIds[alert.id])}
-                  highlighted={highlightedAlertId === alert.id}
-                  cardRef={(el) => {
-                    if (el) cardRefs.current[alert.id] = el;
+              {sourceTab === 'webcam' && (
+                <div className="settings-field">
+                  <label htmlFor="webcam-select">Camera device</label>
+                  <select
+                    id="webcam-select"
+                    className="field-control"
+                    value={webcamIndex}
+                    onChange={(e) => setWebcamIndex(e.target.value)}
+                  >
+                    <option value="0">Primary camera (Camera 0)</option>
+                    <option value="1">Secondary camera (Camera 1)</option>
+                    <option value="2">External / virtual camera (Camera 2)</option>
+                  </select>
+                </div>
+              )}
+
+              {sourceTab === 'upload' && (
+                <div
+                  className={`dropzone settings-dropzone ${dragActive ? 'drag-active' : ''}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragActive(true);
                   }}
-                />
-              ))}
+                  onDragLeave={() => setDragActive(false)}
+                  onDrop={handleDrop}
+                >
+                  <label className="btn btn-secondary btn-full upload-label">
+                    <Upload size={14} />
+                    {uploading ? 'Uploading video…' : 'Choose video file'}
+                    <input
+                      type="file"
+                      accept="video/mp4,video/webm,video/quicktime,video/x-msvideo,.mp4"
+                      onChange={(e) => {
+                        handleFileSelected(e.target.files?.[0]);
+                        e.target.value = '';
+                      }}
+                      disabled={uploading}
+                    />
+                  </label>
+                  {uploadedFile.path ? (
+                    <span className="uploaded-pill">
+                      <FileVideo size={14} />
+                      <strong>{uploadedFile.name}</strong>
+                    </span>
+                  ) : (
+                    <span className="dropzone-hint">Drop an MP4 or MOV recording here</span>
+                  )}
+                </div>
+              )}
 
-              {filteredAlerts.length > visibleLimit && (
+              {sourceTab === 'rtsp' && (
+                <div className="settings-field">
+                  <label htmlFor="rtsp-input">Stream URL</label>
+                  <input
+                    id="rtsp-input"
+                    type="text"
+                    className="field-control"
+                    placeholder="rtsp://user:pass@camera-ip:554/stream1"
+                    value={rtspUrl}
+                    onChange={(e) => setRtspUrl(e.target.value)}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="section-divider" />
+
+            {/* 2. Detection Threshold */}
+            <div className="settings-section">
+              <div className="settings-row-between">
+                <label className="settings-section-title" htmlFor="loiter-slider">
+                  Loitering threshold
+                </label>
+                <div className="threshold-value-wrap">
+                  <input
+                    type="number"
+                    min="1"
+                    max="600"
+                    className="threshold-num tabular-nums"
+                    value={loiterSeconds}
+                    onChange={(e) =>
+                      setLoiterSeconds(Math.max(1, Number(e.target.value) || 10))
+                    }
+                    aria-label="Loitering threshold in seconds"
+                  />
+                  <span className="unit-text">sec</span>
+                </div>
+              </div>
+              <input
+                id="loiter-slider"
+                type="range"
+                min="3"
+                max="60"
+                step="1"
+                className="settings-slider"
+                value={loiterSeconds}
+                onChange={(e) => setLoiterSeconds(Number(e.target.value))}
+              />
+            </div>
+
+            <div className="section-divider" />
+
+            {/* 3. Restricted Zone Editor Controls (outside video!) */}
+            <div className="settings-section">
+              <div className="settings-row-between">
+                <h3 className="settings-section-title">Restricted zone</h3>
+                <span className="chip-subtle tabular-nums">
+                  {zoneEditing
+                    ? `${draftZone.length} corners`
+                    : customZone
+                      ? `Custom (${customZone.length})`
+                      : 'Default'}
+                </span>
+              </div>
+
+              {!zoneEditing ? (
                 <button
                   type="button"
                   className="btn btn-secondary btn-full"
-                  onClick={() => setVisibleLimit((c) => c + INITIAL_VISIBLE)}
+                  onClick={enterZoneEditor}
                 >
-                  Show more ({filteredAlerts.length - visibleLimit} remaining)
+                  <Pentagon size={15} />
+                  Edit Zone
                 </button>
+              ) : (
+                <div className="zone-controls-card">
+                  <p className="zone-guide">
+                    Drag corners or the shaded zone to move. Click a <strong>+</strong> edge
+                    handle to add a corner, or right-click a corner to remove it.
+                  </p>
+
+                  <div className="preset-label">Quick shapes</div>
+                  <div className="preset-grid">
+                    {Object.entries(ZONE_PRESETS).map(([key, preset]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        className="preset-btn"
+                        onClick={() => handlePresetClick(preset.points)}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="zone-tool-row">
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      onClick={() => setDraftZone((pts) => pts.slice(0, -1))}
+                      disabled={draftZone.length === 0}
+                    >
+                      <Undo2 size={13} /> Undo
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      onClick={() => setDraftZone(defaultZone)}
+                    >
+                      <RotateCcw size={13} /> Reset
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      onClick={() => setDraftZone([])}
+                      disabled={draftZone.length === 0}
+                    >
+                      <Trash2 size={13} /> Clear
+                    </button>
+                  </div>
+
+                  <div className="zone-commit-row">
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setZoneEditing(false)}
+                    >
+                      <X size={14} /> Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => handleApplyZone(draftZone)}
+                      disabled={draftZone.length < 3}
+                    >
+                      <Check size={14} /> Apply Zone
+                    </button>
+                  </div>
+                </div>
               )}
-            </>
-          )}
-        </div>
-      </aside>
+            </div>
+
+            <div className="section-divider" />
+
+            {/* 4. Active Rules Summary */}
+            <div className="settings-section">
+              <h3 className="settings-section-title">
+                <ShieldCheck size={14} /> Active rules
+              </h3>
+              <div className="settings-rules-list tabular-nums">
+                <div className="settings-rule-item">
+                  <span>
+                    <i className="dot high" /> Restricted zone
+                  </span>
+                  <strong>{rules.zone_consecutive_frames} frames</strong>
+                </div>
+                <div className="settings-rule-item">
+                  <span>
+                    <i className="dot medium" /> Loitering
+                  </span>
+                  <strong>&gt;{loiterSeconds}s</strong>
+                </div>
+                <div className="settings-rule-item">
+                  <span>
+                    <i className="dot high" /> Unattended bag
+                  </span>
+                  <strong>&gt;{rules.unattended_seconds}s</strong>
+                </div>
+                <div className="settings-rule-item">
+                  <span>Cooldown · clip</span>
+                  <strong>{rules.cooldown_seconds}s · 10s</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+        </aside>
+      )}
     </div>
   );
 }

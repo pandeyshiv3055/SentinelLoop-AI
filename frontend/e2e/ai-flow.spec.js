@@ -12,6 +12,11 @@ test('AI triage badge -> use AI note -> approve -> workflow outbox', async ({ pa
   }
 
   await page.goto('/');
+  // Review Queue is collapsed below the camera by default; expand it before reviewing.
+  const queueToggle = page.getByRole('button', { name: /review queue/i });
+  if ((await queueToggle.getAttribute('aria-expanded')) === 'false') {
+    await queueToggle.click();
+  }
   const firstCard = page.locator('article').first();
 
   // AI triage appears (via WebSocket or lazy fetch) and is advisory only.

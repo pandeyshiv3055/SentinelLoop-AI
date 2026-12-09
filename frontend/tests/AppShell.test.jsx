@@ -124,6 +124,8 @@ describe('SentinelLoop AI App Shell', () => {
 
   it('navigates between Live Monitor, Incidents, Playbooks & Rules, and AI Operations', async () => {
     render(<App />);
+    // Review Queue starts collapsed below the camera; expand it to see pending alerts
+    fireEvent.click(screen.getByRole('button', { name: /review queue/i }));
     await waitFor(() => {
       expect(screen.getByText('Person entered Restricted Zone A.')).toBeInTheDocument();
     });
@@ -167,14 +169,53 @@ describe('SentinelLoop AI App Shell', () => {
     expect(localStorage.getItem('sentinelloop-sidebar-collapsed')).toBe('false');
   });
 
-  it('opens the interactive restricted zone editor and renders the incident timeline', async () => {
+  it('opens the interactive restricted zone editor with presets, toggles settings, and renders timeline', async () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: /edit zone/i }));
     expect(screen.getByLabelText(/restricted zone polygon canvas/i)).toBeInTheDocument();
+
+    // Quick preset works and Apply Zone closes editor
+    fireEvent.click(screen.getByRole('button', { name: /center box/i }));
     fireEvent.click(screen.getByRole('button', { name: /apply zone/i }));
     expect(screen.queryByLabelText(/restricted zone polygon canvas/i)).not.toBeInTheDocument();
 
+    // Camera settings panel collapses and expands
+    fireEvent.click(screen.getByRole('button', { name: /hide camera settings/i }));
+    expect(screen.queryByRole('complementary', { name: /camera settings/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /show camera settings/i }));
+    expect(screen.getByRole('complementary', { name: /camera settings/i })).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole('button', { name: /incidents/i }));
     expect(await screen.findByLabelText(/incident activity timeline/i)).toBeInTheDocument();
+  });
+
+  it('supports Command Palette (Ctrl+K), Alert Snooze, Grid/Split toggle, Bulk selection, and Ask Copilot context', async () => {
+    render(<App />);
+    // Guided setup checklist renders when standby
+    expect(screen.getByLabelText(/quick start checklist/i)).toBeInTheDocument();
+
+    // Command Palette opens with Ctrl+K and navigates to Incidents
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(screen.getByRole('dialog', { name: /command palette/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('option', { name: /go to incidents & timeline/i }));
+    expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
+
+    // Snooze popover activates 15m snooze
+    fireEvent.click(screen.getByRole('button', { name: /alert sound and snooze options/i }));
+    fireEvent.click(screen.getByRole('button', { name: /snooze for 15 minutes/i }));
+    expect(screen.getByText('15m')).toBeInTheDocument();
+
+    // Shift summary strip + Grid/Split toggle + Bulk selection + Ask Copilot context
+    expect(screen.getByLabelText(/shift summary metrics/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /grid view/i }));
+    expect(screen.getByLabelText(/incidents thumbnail grid/i)).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByLabelText(/select alert #101/i));
+    expect(screen.getByRole('region', { name: /bulk incident actions/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /split view/i }));
+    fireEvent.click(screen.getByRole('button', { name: /ask copilot/i }));
+    expect(screen.getByText(/focused incident/i)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /ask about alert #101/i })).toBeInTheDocument();
   });
 });

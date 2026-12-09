@@ -1,8 +1,12 @@
+import { useEffect, useRef, useState } from 'react';
 import {
+  BellOff,
+  Clock,
   MessageSquare,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Search,
   Sun,
   Volume2,
   VolumeX,
@@ -32,15 +36,35 @@ export default function Topbar({
   streamRunning,
   fps,
   audioMuted,
+  isSnoozed,
+  snoozeRemainingMin,
   onToggleMute,
+  onSnoozeForMinutes,
+  onClearSilence,
   theme,
   onToggleTheme,
   copilotOpen,
   onToggleCopilot,
   sidebarCollapsed,
   onToggleSidebar,
+  onOpenCommandPalette,
 }) {
   const meta = TAB_TITLES[activeTab] || TAB_TITLES.monitor;
+  const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const popoverRef = useRef(null);
+
+  useEffect(() => {
+    if (!snoozeOpen) return undefined;
+    const onDocClick = (e) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target)) {
+        setSnoozeOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [snoozeOpen]);
+
+  const isSilenced = audioMuted || isSnoozed;
 
   return (
     <header className="topbar">
@@ -62,6 +86,18 @@ export default function Topbar({
       </div>
 
       <div className="topbar-right">
+        <button
+          type="button"
+          className="cmd-trigger-btn"
+          onClick={onOpenCommandPalette}
+          title="Open command palette (Ctrl+K)"
+          aria-label="Open command palette"
+        >
+          <Search size={14} />
+          <span className="cmd-trigger-text">Quick jump…</span>
+          <kbd className="cmd-kbd">Ctrl K</kbd>
+        </button>
+
         <div
           className={`monitor-pill ${streamRunning ? 'active' : ''}`}
           title={streamRunning ? 'Camera monitoring is running' : 'Monitoring is currently paused'}
@@ -73,15 +109,88 @@ export default function Topbar({
           )}
         </div>
 
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={onToggleMute}
-          title={audioMuted ? 'Unmute alert chime' : 'Mute alert chime'}
-          aria-label={audioMuted ? 'Unmute alert chime' : 'Mute alert chime'}
-        >
-          {audioMuted ? <VolumeX size={17} /> : <Volume2 size={17} />}
-        </button>
+        {/* Alert Audio & Snooze Popover */}
+        <div className="snooze-wrap" ref={popoverRef}>
+          <button
+            type="button"
+            className={`icon-btn ${isSnoozed ? 'snooze-active-btn' : ''}`}
+            onClick={() => setSnoozeOpen((v) => !v)}
+            title={
+              isSnoozed
+                ? `Alert chime snoozed (${snoozeRemainingMin}m left)`
+                : audioMuted
+                  ? 'Alert chime muted'
+                  : 'Alert sound & snooze options'
+            }
+            aria-label="Alert sound and snooze options"
+            aria-expanded={snoozeOpen}
+          >
+            {isSilenced ? <VolumeX size={17} /> : <Volume2 size={17} />}
+            {isSnoozed && <span className="snooze-pill-mini tabular-nums">{snoozeRemainingMin}m</span>}
+          </button>
+
+          {snoozeOpen && (
+            <div className="snooze-popover" role="menu" aria-label="Snooze alert chimes">
+              <div className="snooze-pop-head">
+                <BellOff size={14} />
+                <span>Alert audio</span>
+              </div>
+              {isSilenced && (
+                <button
+                  type="button"
+                  className="snooze-option active-opt"
+                  onClick={() => {
+                    onClearSilence();
+                    setSnoozeOpen(false);
+                  }}
+                >
+                  <Volume2 size={14} /> Resume alert chimes
+                </button>
+              )}
+              <button
+                type="button"
+                className="snooze-option"
+                onClick={() => {
+                  onSnoozeForMinutes(15);
+                  setSnoozeOpen(false);
+                }}
+              >
+                <Clock size={14} /> Snooze for 15 minutes
+              </button>
+              <button
+                type="button"
+                className="snooze-option"
+                onClick={() => {
+                  onSnoozeForMinutes(60);
+                  setSnoozeOpen(false);
+                }}
+              >
+                <Clock size={14} /> Snooze for 1 hour
+              </button>
+              <button
+                type="button"
+                className="snooze-option"
+                onClick={() => {
+                  onSnoozeForMinutes(480);
+                  setSnoozeOpen(false);
+                }}
+              >
+                <Clock size={14} /> Snooze until shift end (8h)
+              </button>
+              <div className="section-divider" />
+              <button
+                type="button"
+                className="snooze-option"
+                onClick={() => {
+                  onToggleMute();
+                  setSnoozeOpen(false);
+                }}
+              >
+                <VolumeX size={14} /> {audioMuted ? 'Unmute chime' : 'Mute indefinitely'}
+              </button>
+            </div>
+          )}
+        </div>
 
         <button
           type="button"
