@@ -1,4 +1,5 @@
-﻿from datetime import datetime, timezone
+import json
+from datetime import datetime, timezone
 from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, Text
 
 from backend.database import Base
@@ -6,6 +7,21 @@ from backend.database import Base
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+ALL_RULE_TYPES = (
+    "RESTRICTED_ZONE_INTRUSION",
+    "UNATTENDED_OBJECT",
+    "LOITERING_DETECTED",
+    "UNAUTHORIZED_GATE_ENTRY",
+    "WEAPON_DETECTED",
+    "THEFT_DETECTED",
+    "FIGHTING_DETECTED",
+)
+DEFAULT_ENABLED_RULES_JSON = json.dumps({r: True for r in ALL_RULE_TYPES})
+DEFAULT_ACTIVE_HOURS_JSON = '{"start": "18:00", "end": "08:00"}'
+ZONE_TYPES = ("TRIPWIRE", "RESTRICTED_POLYGON", "ASSET_ZONE")
+DEFAULT_ZONE_POINTS_JSON = "[[0.45, 0.20], [0.95, 0.20], [0.95, 0.90], [0.45, 0.90]]"
 
 
 class Alert(Base):
@@ -24,6 +40,8 @@ class Alert(Base):
     manager_note = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, index=True)
     reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    # Structured CV evidence (zone name, weapon class, involved trackers, ...). JSON text.
+    meta_json = Column(Text, nullable=True)
 
 
 class RuleConfig(Base):
@@ -40,6 +58,8 @@ class RuleConfig(Base):
         nullable=False,
         default="[[0.45, 0.20], [0.95, 0.20], [0.95, 0.90], [0.45, 0.90]]",
     )
+    # {"RESTRICTED_ZONE_INTRUSION": true, ..., "FIGHTING_DETECTED": true}
+    enabled_rules_json = Column(Text, nullable=False, default=DEFAULT_ENABLED_RULES_JSON)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 
 
@@ -85,7 +105,25 @@ class GatewayCall(Base):
     prompt_tokens = Column(Integer, nullable=False, default=0)
     completion_tokens = Column(Integer, nullable=False, default=0)
     cost_usd = Column(Float, nullable=False, default=0.0)
+    error_detail = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, index=True)
+
+
+class CameraZone(Base):
+    """User-drawn geometry per video source (normalized [0,1] coordinates)."""
+
+    __tablename__ = "camera_zones"
+
+    id = Column(Integer, primary_key=True, index=True)
+    source_key = Column(String(255), nullable=False, default="default", index=True)
+    name = Column(String(120), nullable=False)
+    zone_type = Column(String(40), nullable=False)  # TRIPWIRE | RESTRICTED_POLYGON | ASSET_ZONE
+    points_json = Column(Text, nullable=False)
+    meta_json = Column(Text, nullable=False, default="{}")
+    schedule_mode = Column(String(32), nullable=False, default="ALWAYS")  # ALWAYS | AFTER_HOURS | CUSTOM
+    active_hours_json = Column(Text, nullable=False, default=DEFAULT_ACTIVE_HOURS_JSON)
+    enabled = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
 class RuleChangeRequest(Base):

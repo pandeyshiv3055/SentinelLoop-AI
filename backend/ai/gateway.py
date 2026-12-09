@@ -19,6 +19,16 @@ from backend.observability import traced_gateway
 
 logger = logging.getLogger("guardvision.gateway")
 
+_FAKE_INTENTS = {
+    "UNAUTHORIZED_GATE_ENTRY": "unauthorized_or_forced_entry",
+    "WEAPON_DETECTED": "weapon_or_sharp_object_held",
+    "THEFT_DETECTED": "theft_or_unauthorized_removal",
+    "FIGHTING_DETECTED": "physical_fighting_or_assault",
+    "UNATTENDED_OBJECT": "suspicious_loitering_or_unattended_bag",
+    "LOITERING_DETECTED": "suspicious_loitering_or_unattended_bag",
+    "RESTRICTED_ZONE_INTRUSION": "unauthorized_or_forced_entry",
+}
+
 # (model, messages, timeout) -> {"text","prompt_tokens","completion_tokens","cost_usd"}
 CompletionFn = Callable[[str, List[dict], float], Awaitable[Dict[str, Any]]]
 
@@ -166,6 +176,7 @@ class LLMGateway:
                         prompt_tokens=res.prompt_tokens,
                         completion_tokens=res.completion_tokens,
                         cost_usd=res.cost_usd,
+                        error_detail=(res.error_detail or res.error or None),
                     )
                 )
                 db.commit()
@@ -174,8 +185,12 @@ class LLMGateway:
         except Exception as exc:  # pragma: no cover
             logger.warning("Failed recording gateway call: %s", exc)
 
-    async def _call_with_retry(self, model: str, messages: List[dict]) -> Dict[str, Any]:
-        timeout = self.settings.LLM_TIMEOUT_SEC
+    def timeout_for(self, task: str) -> float:
+        s = self.settings
+        return float(s.LLM_VISION_TIMEOUT_SEC if task == "vision" else s.LLM_TIMEOUT_SEC)
+
+    async def _call_with_retry(self, model: str, messages: List[dict], task: str = "text") -> Dict[str, Any]:
+        timeout = self.timeout_for(task)
         try:
             return await asyncio.wait_for(self._completion_fn(model, messages, timeout), timeout + 2)
         except Exception as exc:
@@ -200,28 +215,45 @@ class LLMGateway:
 
         models = self.models_for(task)
         if not models:
-            return GatewayResult(error="no_provider_available")
+            configured = self.settings.vision_models if task == "vision" else self.settings.text_models
+            res = GatewayResult(
+                error="no_provider_available",
+                error_detail=(
+                    f"No usable {task} model among {configured or '[]'}: check GEMINI_API_KEY / OPENAI_API_KEY, "
+                    f"REMOTE_VLM_ALLOWED and LLM_{'VISION' if task == 'vision' else 'TEXT'}_MODELS."
+                ),
+            )
+            self._record(task, alert_id, res)
+            return res
 
         last_error = "unknown"
+        errors: List[str] = []
         for idx, model in enumerate(models):
             msgs = list(messages)
             for attempt in range(2 if response_model else 1):
                 try:
-                    out = await self._call_with_retry(model, msgs)
+                    out = await self._call_with_retry(model, msgs, task)
                 except Exception as exc:
-                    last_error = f"{model}: {type(exc).__name__}: {str(exc)[:200]}"
+                    detail = str(exc) or repr(exc)
+                    if isinstance(exc, asyncio.TimeoutError):
+                        detail = f"timed out after {self.timeout_for(task):.0f}s"
+                    last_error = f"{model}: {type(exc).__name__}: {detail[:200]}"
+                    errors.append(f"{model}: {type(exc).__name__}: {detail[:600]}")
                     logger.warning("Gateway model failed (%s)", last_error)
                     break
                 text = out.get("text", "") or ""
                 parsed = None
                 if response_model is not None:
                     raw = extract_json(text)
+                    validation_msg = "no JSON object found"
                     try:
                         parsed = response_model.model_validate(raw).model_dump() if raw is not None else None
-                    except ValidationError:
+                    except ValidationError as exc:
                         parsed = None
+                        validation_msg = str(exc).replace("\n", " ")[:300]
                     if parsed is None:
                         last_error = f"{model}: invalid_json"
+                        errors.append(f"{model}: invalid_json ({validation_msg}); raw={text[:200]!r}")
                         msgs = msgs + [{"role": "user", "content": "Return valid JSON only, matching the schema."}]
                         continue
                 latency = (time.monotonic() - start) * 1000.0
@@ -234,15 +266,23 @@ class LLMGateway:
                     prompt_tokens=int(out.get("prompt_tokens", 0) or 0),
                     completion_tokens=int(out.get("completion_tokens", 0) or 0),
                     cost_usd=float(out.get("cost_usd", 0.0) or 0.0),
+                    error_detail=("; ".join(errors)[:2000] or None) if idx > 0 or errors else None,
                 )
+                if res.error_detail:
+                    res.error = None  # succeeded on a fallback: keep the earlier failures for debugging only
                 self.stats["calls"] += 1
                 self.stats["fallbacks"] += 1 if res.fallback_used else 0
                 self.stats["last_latency_ms"] = latency
                 self._record(task, alert_id, res)
                 return res
 
-        res = GatewayResult(error=last_error, latency_ms=(time.monotonic() - start) * 1000.0)
+        res = GatewayResult(
+            error=last_error,
+            error_detail="; ".join(errors)[:2000] or last_error,
+            latency_ms=(time.monotonic() - start) * 1000.0,
+        )
         self.stats["failures"] += 1
+        self.stats["last_error"] = res.error_detail
         self._record(task, alert_id, res)
         return res
 
@@ -260,12 +300,24 @@ class FakeGateway(LLMGateway):
     def _default_handler(task: str, messages: List[dict]) -> str:
         blob = json.dumps(messages, default=str)
         if task == "vision":
+            temporal = "5-frame chronological" in blob
+            rule = next((r for r in _FAKE_INTENTS if r in blob), "RESTRICTED_ZONE_INTRUSION")
             return json.dumps(
                 {
-                    "scene_description": "A person is visible near a restricted area.",
+                    "scene_summary": "A person is visible near a restricted area.",
+                    "behavioral_intent": _FAKE_INTENTS[rule],
+                    "temporal_progression": (
+                        "Frames 1-2 show the subject approaching; frame 3 shows the trigger; frames 4-5 confirm "
+                        "the subject continuing the action."
+                        if temporal
+                        else "Single snapshot - motion not observable."
+                    ),
+                    "primary_subject_description": "Adult in dark clothing.",
+                    "corroborates_rule": True,
                     "is_person_authorized_likely": False,
                     "object_correctly_identified": True,
                     "false_alarm_likelihood": 0.2,
+                    "confidence": 0.8,
                 }
             )
         high = "severity=HIGH" in blob

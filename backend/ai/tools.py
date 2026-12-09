@@ -4,13 +4,38 @@ SAFETY: none of these can approve/disapprove alerts or start/stop streams.
 Rule changes are only *proposals* that a human must approve.
 """
 import json
-from typing import Any, Dict, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
 
 from backend.ai.governance import audit
 from backend.ai.governance.policy import redact
 from backend.database import SessionLocal
-from backend.models import AiTriage, Alert, RuleChangeRequest, RuleConfig
+from backend.models import ALL_RULE_TYPES, AiTriage, Alert, RuleChangeRequest, RuleConfig
 from backend.schemas import AlertResponse
+
+RULE_TYPES: List[str] = list(ALL_RULE_TYPES)
+# friendly words a manager might use -> canonical rule type
+RULE_ALIASES: Dict[str, str] = {
+    "WEAPON": "WEAPON_DETECTED",
+    "KNIFE": "WEAPON_DETECTED",
+    "GUN": "WEAPON_DETECTED",
+    "SHARP": "WEAPON_DETECTED",
+    "THEFT": "THEFT_DETECTED",
+    "STEAL": "THEFT_DETECTED",
+    "STOLEN": "THEFT_DETECTED",
+    "ASSET": "THEFT_DETECTED",
+    "FIGHT": "FIGHTING_DETECTED",
+    "ASSAULT": "FIGHTING_DETECTED",
+    "ALTERCATION": "FIGHTING_DETECTED",
+    "GATE": "UNAUTHORIZED_GATE_ENTRY",
+    "TRIPWIRE": "UNAUTHORIZED_GATE_ENTRY",
+    "ENTRY": "UNAUTHORIZED_GATE_ENTRY",
+    "INTRUSION": "RESTRICTED_ZONE_INTRUSION",
+    "RESTRICTED": "RESTRICTED_ZONE_INTRUSION",
+    "UNATTENDED": "UNATTENDED_OBJECT",
+    "BAG": "UNATTENDED_OBJECT",
+    "LOITER": "LOITERING_DETECTED",
+}
 
 # field -> (min, max, cast)
 RULE_FIELDS: Dict[str, tuple] = {
@@ -22,21 +47,83 @@ RULE_FIELDS: Dict[str, tuple] = {
 }
 
 
-def list_alerts(status: str = "PENDING", limit: int = 20) -> list:
-    """List alerts newest first. status: ALL|PENDING|APPROVED|DISAPPROVED."""
+def _resolve_rule_types(rule_type: Optional[str]) -> Optional[List[str]]:
+    """Accepts exact rule names, friendly aliases ('weapon', 'theft', 'gate', 'fight') or comma lists."""
+    if not rule_type:
+        return None
+    out: List[str] = []
+    for raw in str(rule_type).replace(" or ", ",").replace(" and ", ",").split(","):
+        key = raw.strip().upper().replace(" ", "_").replace("-", "_")
+        if not key or key == "ALL":
+            continue
+        if key in RULE_TYPES:
+            out.append(key)
+            continue
+        match = next((rule for alias, rule in RULE_ALIASES.items() if alias in key), None)
+        if match is None:
+            raise ValueError(f"unknown rule_type '{raw.strip()}'; allowed: {', '.join(RULE_TYPES)}")
+        out.append(match)
+    return sorted(set(out)) or None
+
+
+def list_alerts(status: str = "PENDING", limit: int = 20, rule_type: Optional[str] = None, since: Optional[str] = None) -> list:
+    """List alerts newest first. status: ALL|PENDING|APPROVED|DISAPPROVED; rule_type: rule name(s)/alias;
+    since: 'today' | '24h' | ISO date."""
     status = (status or "PENDING").upper()
     if status not in {"ALL", "PENDING", "APPROVED", "DISAPPROVED"}:
         raise ValueError("status must be ALL, PENDING, APPROVED or DISAPPROVED")
     limit = max(1, min(int(limit), 100))
+    rules = _resolve_rule_types(rule_type)
+    start = _since_to_datetime(since)
     db = SessionLocal()
     try:
         q = db.query(Alert)
         if status != "ALL":
             q = q.filter(Alert.status == status)
+        if rules:
+            q = q.filter(Alert.rule_type.in_(rules))
+        if start is not None:
+            q = q.filter(Alert.created_at >= start)
         rows = q.order_by(Alert.created_at.desc(), Alert.id.desc()).limit(limit).all()
         return [AlertResponse.model_validate(r).model_dump(mode="json") for r in rows]
     finally:
         db.close()
+
+
+def _since_to_datetime(since: Optional[str]) -> Optional[datetime]:
+    if not since:
+        return None
+    s = str(since).strip().lower()
+    now = datetime.now(timezone.utc)
+    if s in ("today", "shift"):
+        local_midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+        return local_midnight.astimezone(timezone.utc)
+    if s.endswith("h") and s[:-1].isdigit():
+        return now - timedelta(hours=int(s[:-1]))
+    if s.endswith("d") and s[:-1].isdigit():
+        return now - timedelta(days=int(s[:-1]))
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise ValueError("since must be 'today', '<N>h', '<N>d' or an ISO date") from exc
+
+
+def summarize_alerts(rule_type: Optional[str] = None, since: Optional[str] = "today") -> dict:
+    """Counts by rule and status (e.g. 'Summarize unauthorized gate entries today')."""
+    rows = list_alerts(status="ALL", limit=100, rule_type=rule_type, since=since)
+    by_rule: Dict[str, Dict[str, int]] = {}
+    for a in rows:
+        bucket = by_rule.setdefault(a["rule_type"], {"PENDING": 0, "APPROVED": 0, "DISAPPROVED": 0, "total": 0})
+        bucket[a["status"]] = bucket.get(a["status"], 0) + 1
+        bucket["total"] += 1
+    return {
+        "since": since,
+        "rule_filter": _resolve_rule_types(rule_type),
+        "total": len(rows),
+        "by_rule": by_rule,
+        "latest": [{k: a[k] for k in ("id", "rule_type", "status", "summary", "created_at")} for a in rows[:5]],
+    }
 
 
 def get_alert_with_triage(alert_id: int) -> dict:
@@ -123,7 +210,15 @@ def draft_review_note(alert_id: int, note: str) -> dict:
 
 # name -> (callable, description)
 TOOL_REGISTRY: Dict[str, tuple] = {
-    "list_alerts": (list_alerts, "list_alerts(status='PENDING', limit=20): recent alerts"),
+    "list_alerts": (
+        list_alerts,
+        "list_alerts(status='PENDING', limit=20, rule_type=None, since=None): recent alerts; rule_type is one or "
+        "more of " + "|".join(RULE_TYPES) + " (aliases like 'weapon or theft' work); since='today'|'24h'|ISO date",
+    ),
+    "summarize_alerts": (
+        summarize_alerts,
+        "summarize_alerts(rule_type=None, since='today'): counts per rule/status plus latest alerts",
+    ),
     "get_alert_with_triage": (get_alert_with_triage, "get_alert_with_triage(alert_id): one alert + AI triage"),
     "search_sops": (search_sops, "search_sops(query, rule_type=None): search security policies"),
     "propose_rule_change": (

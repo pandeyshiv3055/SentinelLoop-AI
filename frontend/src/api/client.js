@@ -67,6 +67,16 @@ export const startStream = ({ source, loiter_seconds, restricted_zone = null }) 
       : { source, loiter_seconds },
   });
 export const stopStream = () => apiRequest('/api/stream/stop', { method: 'POST' });
+export const updateRuleToggles = (enabledRules) =>
+  apiRequest('/api/rules/toggles', { method: 'PUT', body: { enabled_rules: enabledRules } });
+
+// --- Camera zones (tripwires / restricted polygons / protected asset areas) ---
+export const getZones = (sourceKey = 'default') =>
+  apiRequest(`/api/zones?source_key=${encodeURIComponent(sourceKey)}`);
+export const createZone = (zone) => apiRequest('/api/zones', { method: 'POST', body: zone });
+export const updateZone = (zoneId, patch) =>
+  apiRequest(`/api/zones/${zoneId}`, { method: 'PUT', body: patch });
+export const deleteZone = (zoneId) => apiRequest(`/api/zones/${zoneId}`, { method: 'DELETE' });
 export const uploadVideoFile = (file) => {
   const formData = new FormData();
   formData.append('file', file);
@@ -76,6 +86,15 @@ export const uploadVideoFile = (file) => {
 // --- Alerts ---
 export const getAlerts = (status = 'ALL') =>
   apiRequest(`/api/alerts?status=${encodeURIComponent(status)}`);
+export const bulkDismissAlerts = ({ alert_ids = null, rule_type = null, manager_note } = {}) =>
+  apiRequest('/api/alerts/bulk-dismiss', {
+    method: 'POST',
+    body: {
+      ...(alert_ids ? { alert_ids } : {}),
+      ...(rule_type ? { rule_type } : {}),
+      ...(manager_note ? { manager_note } : {}),
+    },
+  });
 export const reviewAlert = (alertId, { decision, manager_note }) =>
   apiRequest(`/api/alerts/${alertId}/review`, {
     method: 'POST',

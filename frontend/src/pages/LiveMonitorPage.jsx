@@ -1,7 +1,8 @@
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Archive,
   ArrowUpRight,
   Bell,
   Camera,
@@ -25,13 +26,25 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { API_BASE } from '../api/client';
+import {
+  API_BASE,
+  bulkDismissAlerts,
+  createZone,
+  deleteZone,
+  getZones,
+  updateRuleToggles,
+} from '../api/client';
 import AlertCard from '../components/incidents/AlertCard';
 import ZoneEditorOverlay from '../components/monitor/ZoneEditorOverlay';
+import InteractiveZoneOverlay, { ZoneEditorToolbar } from '../components/ZoneEditorOverlay';
 import { ZONE_PRESETS } from '../utils/zonePresets';
+import { RULE_TOGGLES } from '../utils/formatters';
+import { EMPTY_DRAFT, sourceKeyFor } from '../utils/zoneGeometry';
 
 const INITIAL_VISIBLE = 12;
 const FALLBACK_ZONE = ZONE_PRESETS.right.points;
+const DEFAULT_ASSET_CLASSES = ['laptop', 'backpack', 'handbag', 'cell phone', 'suitcase'];
+const AFTER_HOURS = { start: '18:00', end: '08:00' };
 
 export default function LiveMonitorPage({
   stream,
@@ -79,6 +92,20 @@ export default function LiveMonitorPage({
   const [customZone, setCustomZone] = useState(null);
   const [draftZone, setDraftZone] = useState(FALLBACK_ZONE);
 
+  // Behavioral zone editor (tripwires / restricted polygons / protected asset boxes per source)
+  const imgRef = useRef(null);
+  const [drawMode, setDrawMode] = useState('VIEW');
+  const [zoneDraft, setZoneDraft] = useState(EMPTY_DRAFT);
+  const [zoneName, setZoneName] = useState('');
+  const [zoneSchedule, setZoneSchedule] = useState('ALWAYS');
+  const [tripwireSide, setTripwireSide] = useState('right');
+  const [savedZones, setSavedZones] = useState([]);
+  const [zoneBusy, setZoneBusy] = useState(false);
+  const [zoneError, setZoneError] = useState('');
+  const [ruleBusy, setRuleBusy] = useState(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+
   const {
     streamStatus,
     rules,
@@ -92,6 +119,7 @@ export default function LiveMonitorPage({
     uploadVideo,
     start,
     stop,
+    refreshRules,
   } = stream;
 
   const {
@@ -116,6 +144,119 @@ export default function LiveMonitorPage({
     if (sourceTab === 'upload') return uploadedFile.path;
     return rtspUrl.trim();
   }, [sourceTab, webcamIndex, uploadedFile.path, rtspUrl]);
+
+  const sourceKey = useMemo(
+    () => sourceKeyFor({ sourceTab, webcamIndex, uploadedName: uploadedFile.name, rtspUrl }),
+    [sourceTab, webcamIndex, uploadedFile.name, rtspUrl]
+  );
+  const zonesInherited =
+    sourceKey !== 'default' && savedZones.length > 0 && savedZones.every((z) => z.source_key !== sourceKey);
+
+  const refreshZones = useCallback(async () => {
+    try {
+      const data = await getZones(sourceKey);
+      setSavedZones(Array.isArray(data) ? data : []);
+    } catch {
+      setSavedZones([]);
+    }
+  }, [sourceKey]);
+
+  // Re-fetch zones whenever the user switches webcam / uploaded MP4 / RTSP URL
+  useEffect(() => {
+    const t = setTimeout(refreshZones, 0);
+    return () => clearTimeout(t);
+  }, [refreshZones]);
+
+  const changeDrawMode = (nextMode) => {
+    setDrawMode(nextMode);
+    setZoneDraft(EMPTY_DRAFT);
+    setZoneError('');
+    if (nextMode !== 'VIEW') setZoneEditing(false);
+  };
+
+  const handleSaveZone = async () => {
+    setZoneBusy(true);
+    setZoneError('');
+    try {
+      if (zonesInherited) {
+        // First custom zone for this source: carry the inherited defaults over so they keep applying.
+        for (const z of savedZones) {
+          await createZone({
+            source_key: sourceKey,
+            name: z.name,
+            zone_type: z.zone_type,
+            points: z.points,
+            meta: z.meta,
+            schedule_mode: z.schedule_mode,
+            active_hours: z.active_hours,
+            enabled: z.enabled,
+          });
+        }
+      }
+      const meta =
+        drawMode === 'TRIPWIRE'
+          ? { entry_direction: 'IN', in_side: tripwireSide }
+          : drawMode === 'ASSET_ZONE'
+            ? { monitored_classes: DEFAULT_ASSET_CLASSES, grace_seconds: 3.0 }
+            : { min_frames: 5 };
+      await createZone({
+        source_key: sourceKey,
+        name: zoneName.trim(),
+        zone_type: drawMode,
+        points: zoneDraft.points,
+        meta,
+        schedule_mode: zoneSchedule,
+        active_hours: AFTER_HOURS,
+      });
+      setZoneDraft(EMPTY_DRAFT);
+      setZoneName('');
+      await refreshZones();
+    } catch (err) {
+      setZoneError(err.message || 'Could not save zone.');
+    } finally {
+      setZoneBusy(false);
+    }
+  };
+
+  const handleDeleteZone = async (zone) => {
+    setZoneBusy(true);
+    setZoneError('');
+    try {
+      await deleteZone(zone.id);
+      await refreshZones();
+    } catch (err) {
+      setZoneError(err.message || 'Could not delete zone.');
+    } finally {
+      setZoneBusy(false);
+    }
+  };
+
+  const enabledRules = rules?.enabled_rules || {};
+  const handleToggleRule = async (ruleKey) => {
+    const next = enabledRules[ruleKey] === false;
+    setRuleBusy(ruleKey);
+    try {
+      await updateRuleToggles({ [ruleKey]: next });
+      await refreshRules?.();
+    } catch (err) {
+      setStreamError(err.message || 'Could not update rule.');
+    } finally {
+      setRuleBusy(null);
+    }
+  };
+
+  const handleClearPending = async () => {
+    setClearing(true);
+    try {
+      await bulkDismissAlerts({ manager_note: 'Archived as noise from the manager queue (Clear Pending).' });
+      setConfirmClear(false);
+      await refreshAlerts();
+    } catch (err) {
+      setStreamError(err.message || 'Could not clear pending alerts.');
+    } finally {
+      setClearing(false);
+    }
+  };
 
   const filteredAlerts = useMemo(() => {
     if (filterStatus === 'ALL') return alerts;
@@ -162,6 +303,7 @@ export default function LiveMonitorPage({
   const enterZoneEditor = () => {
     setDraftZone(customZone || defaultZone);
     setZoneEditing(true);
+    setDrawMode('VIEW');
     setSettingsOpen(true);
   };
 
@@ -256,6 +398,7 @@ export default function LiveMonitorPage({
                 <>
                   <img
                     key={streamSession}
+                    ref={imgRef}
                     className="viewport-img"
                     src={`${API_BASE}/api/stream/feed?session=${streamSession}`}
                     alt="SentinelLoop live detection feed"
@@ -338,8 +481,41 @@ export default function LiveMonitorPage({
                   showGrid={!isFeedLive}
                 />
               )}
+
+              {!zoneEditing && (drawMode !== 'VIEW' || (!isFeedLive && savedZones.length > 0)) && (
+                <InteractiveZoneOverlay
+                  imgRef={imgRef}
+                  mode={drawMode}
+                  zones={savedZones}
+                  draft={zoneDraft}
+                  onDraftChange={setZoneDraft}
+                  inSide={tripwireSide}
+                  // The live feed already has zones burned in by the detector; avoid double drawing.
+                  showSaved={!isFeedLive}
+                />
+              )}
             </div>
           </div>
+
+          <ZoneEditorToolbar
+            mode={drawMode}
+            onModeChange={changeDrawMode}
+            draft={zoneDraft}
+            zoneName={zoneName}
+            onZoneNameChange={setZoneName}
+            schedule={zoneSchedule}
+            onScheduleChange={setZoneSchedule}
+            inSide={tripwireSide}
+            onFlipDirection={() => setTripwireSide((s) => (s === 'left' ? 'right' : 'left'))}
+            onSave={handleSaveZone}
+            onClear={() => setZoneDraft(EMPTY_DRAFT)}
+            zones={savedZones}
+            onDeleteZone={handleDeleteZone}
+            busy={zoneBusy}
+            sourceKey={sourceKey}
+            inherited={zonesInherited}
+            error={zoneError}
+          />
         </section>
 
         {/* COLLAPSIBLE REVIEW QUEUE DOCKED BELOW CAMERA */}
@@ -379,6 +555,33 @@ export default function LiveMonitorPage({
             </button>
 
             <div className="queue-header-actions">
+              {counts.PENDING > 0 &&
+                (confirmClear ? (
+                  <span className="clear-confirm" role="group" aria-label="Confirm clear pending">
+                    <span>Archive {counts.PENDING} pending as false alarms?</span>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm danger"
+                      onClick={handleClearPending}
+                      disabled={clearing}
+                    >
+                      {clearing ? 'Archiving…' : 'Confirm'}
+                    </button>
+                    <button type="button" className="btn-ghost-sm" onClick={() => setConfirmClear(false)}>
+                      Cancel
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-ghost-sm"
+                    onClick={() => setConfirmClear(true)}
+                    title="Archive all pending alerts as false alarms (bulk dismiss)"
+                  >
+                    <Archive size={14} />
+                    Clear Pending
+                  </button>
+                ))}
               <button
                 type="button"
                 className="btn-ghost-sm"
@@ -731,6 +934,27 @@ export default function LiveMonitorPage({
               <h3 className="settings-section-title">
                 <ShieldCheck size={14} /> Active rules
               </h3>
+              <div className="rule-toggle-grid" role="group" aria-label="Detection rule toggles">
+                {RULE_TOGGLES.map((rule) => {
+                  const on = enabledRules[rule.key] !== false;
+                  return (
+                    <button
+                      key={rule.key}
+                      type="button"
+                      role="switch"
+                      aria-checked={on}
+                      aria-label={`${rule.label} detector`}
+                      className={`rule-toggle-pill ${on ? 'on' : 'off'}`}
+                      onClick={() => handleToggleRule(rule.key)}
+                      disabled={ruleBusy === rule.key}
+                    >
+                      <i className={`dot ${on ? rule.severity : 'off'}`} />
+                      {rule.label}
+                      <span className="rule-toggle-state">{on ? 'ON' : 'OFF'}</span>
+                    </button>
+                  );
+                })}
+              </div>
               <div className="settings-rules-list tabular-nums">
                 <div className="settings-rule-item">
                   <span>

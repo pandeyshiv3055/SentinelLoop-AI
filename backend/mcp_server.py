@@ -73,9 +73,13 @@ def alert_resource(alert_id: int) -> str:
 
 # ---- tools ----------------------------------------------------------------
 @mcp.tool()
-def list_alerts(status: str = "PENDING", limit: int = 20) -> list:
-    """List alerts newest first. status is ALL, PENDING, APPROVED or DISAPPROVED (read only)."""
-    items = _call("GET", "/api/alerts", params={"status": status.upper()})
+def list_alerts(status: str = "PENDING", limit: int = 20, rule_type: str = "") -> list:
+    """List alerts newest first. status is ALL, PENDING, APPROVED or DISAPPROVED (read only).
+    rule_type optionally filters by one or more comma-separated rule types, e.g. WEAPON_DETECTED,THEFT_DETECTED."""
+    params = {"status": status.upper()}
+    if rule_type:
+        params["rule_type"] = rule_type
+    items = _call("GET", "/api/alerts", params=params)
     return items[: max(1, min(int(limit), 100))]
 
 

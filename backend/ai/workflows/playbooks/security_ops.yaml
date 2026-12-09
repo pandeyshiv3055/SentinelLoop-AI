@@ -1,7 +1,31 @@
 name: security_ops
-version: 1
-description: Security operations playbook (approved incidents are ticketed and notified).
+version: 2
+description: Security operations playbook (approved incidents are ticketed and notified; weapons and fights escalate at high priority).
 workflows:
+  # Specific routes first: the first workflow whose filters match an alert wins.
+  - on: alert_approved
+    rule_type_in: [WEAPON_DETECTED, FIGHTING_DETECTED]
+    steps:
+      - id: summarize
+        action: llm_summary
+        continue_on_error: true
+      - id: escalate
+        action: slack_webhook
+        channel: "#security-escalations"
+        priority: high
+        continue_on_error: true
+      - id: evidence_zip
+        action: export_evidence_zip
+        include: [thumbnail, clip, triage, audit]
+      - id: ticket
+        action: create_ticket
+        system: jira
+        project: SEC
+        issue_type: Critical Incident
+        continue_on_error: true
+      - id: archive
+        action: archive_clip
+        continue_on_error: true
   - on: alert_approved
     severity_in: [HIGH, MEDIUM]
     steps:

@@ -36,7 +36,7 @@ const SAMPLE_ALERTS = [
 ];
 
 function mockBackendFetch() {
-  return vi.fn().mockImplementation((url) => {
+  return vi.fn().mockImplementation((url, opts = {}) => {
     const u = String(url);
     const json = (data, status = 200) =>
       Promise.resolve({
@@ -46,6 +46,14 @@ function mockBackendFetch() {
         json: async () => data,
       });
 
+    if (u.includes('/api/alerts/bulk-dismiss')) return json({ dismissed: 1, alert_ids: [101] });
+    if (u.includes('/api/zones')) {
+      if ((opts.method || 'GET') === 'POST') return json({ id: 77, ...JSON.parse(opts.body) }, 201);
+      return json([]);
+    }
+    if (u.includes('/api/rules/toggles')) {
+      return json({ enabled_rules: JSON.parse(opts.body).enabled_rules });
+    }
     if (u.includes('/api/alerts')) return json(SAMPLE_ALERTS);
     if (u.includes('/api/stream/status')) {
       return json({ running: false, source: '', fps: 0, active_tracks: 0, error: null });
@@ -58,6 +66,15 @@ function mockBackendFetch() {
         zone_consecutive_frames: 5,
         cooldown_seconds: 20,
         restricted_zone: [],
+        enabled_rules: {
+          RESTRICTED_ZONE_INTRUSION: true,
+          UNATTENDED_OBJECT: true,
+          LOITERING_DETECTED: true,
+          UNAUTHORIZED_GATE_ENTRY: true,
+          WEAPON_DETECTED: true,
+          THEFT_DETECTED: true,
+          FIGHTING_DETECTED: true,
+        },
       });
     }
     if (u.includes('/api/ai/triage/')) return json({}, 404);
@@ -187,6 +204,48 @@ describe('SentinelLoop AI App Shell', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /incidents/i }));
     expect(await screen.findByLabelText(/incident activity timeline/i)).toBeInTheDocument();
+  });
+
+  it('toggles behavioral rules, switches zone draw modes, fetches zones per source and clears pending', async () => {
+    render(<App />);
+    // zones fetched for the default webcam source
+    await waitFor(() => {
+      expect(fetch.mock.calls.some(([u]) => String(u).includes('/api/zones?source_key=webcam%3A0'))).toBe(true);
+    });
+
+    // 7 live rule toggles
+    const weapon = await screen.findByRole('switch', { name: /weapon\/sharp object detector/i });
+    expect(screen.getAllByRole('switch')).toHaveLength(7);
+    fireEvent.click(weapon);
+    await waitFor(() => {
+      const call = fetch.mock.calls.find(([u]) => String(u).includes('/api/rules/toggles'));
+      expect(call).toBeTruthy();
+      expect(JSON.parse(call[1].body)).toEqual({ enabled_rules: { WEAPON_DETECTED: false } });
+    });
+
+    // drawing modes + canvas overlay
+    fireEvent.click(screen.getByRole('button', { name: /draw gate tripwire/i }));
+    expect(screen.getByLabelText(/interactive zone drawing canvas/i)).toHaveAttribute('data-mode', 'TRIPWIRE');
+    expect(screen.getByRole('button', { name: /flip entry direction/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /draw protected asset box/i }));
+    expect(screen.getByLabelText(/interactive zone drawing canvas/i)).toHaveAttribute('data-mode', 'ASSET_ZONE');
+    fireEvent.click(screen.getByRole('button', { name: /view only/i }));
+    expect(screen.queryByLabelText(/interactive zone drawing canvas/i)).not.toBeInTheDocument();
+
+    // switching to an RTSP source re-fetches zones for that source key
+    fireEvent.click(screen.getByRole('tab', { name: /rtsp/i }));
+    await waitFor(() => {
+      expect(
+        fetch.mock.calls.some(([u]) => String(u).includes(`/api/zones?source_key=${encodeURIComponent('rtsp://127.0.0.1:8554/live')}`))
+      ).toBe(true);
+    });
+
+    // bulk noise cleanup with confirmation
+    fireEvent.click(await screen.findByRole('button', { name: /clear pending/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^confirm$/i }));
+    await waitFor(() => {
+      expect(fetch.mock.calls.some(([u, o]) => String(u).includes('/api/alerts/bulk-dismiss') && o?.method === 'POST')).toBe(true);
+    });
   });
 
   it('supports Command Palette (Ctrl+K), Alert Snooze, Grid/Split toggle, Bulk selection, and Ask Copilot context', async () => {

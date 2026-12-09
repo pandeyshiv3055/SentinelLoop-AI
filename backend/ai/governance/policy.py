@@ -4,6 +4,19 @@ from typing import Tuple
 
 from backend.ai.schemas import TriageResult, VisionFinding
 
+# CV rules whose alerts are always treated as HIGH severity by the guardrail.
+HIGH_SEVERITY_RULES = frozenset(
+    {
+        "RESTRICTED_ZONE_INTRUSION",
+        "UNATTENDED_OBJECT",
+        "UNAUTHORIZED_GATE_ENTRY",
+        "WEAPON_DETECTED",
+        "THEFT_DETECTED",
+        "FIGHTING_DETECTED",
+    }
+)
+FALSE_ALARM_OVERRIDE_THRESHOLD = 0.8
+
 _PATTERNS = [
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[REDACTED]"),
     (re.compile(r"\b(?:sk|pk|api|key|token)[-_][A-Za-z0-9_\-]{8,}\b", re.I), "[REDACTED]"),
@@ -53,18 +66,23 @@ def sanitize_for_prompt(text: str, max_len: int = 500) -> str:
 
 
 def enforce(result: TriageResult, alert: dict, vision: VisionFinding | None) -> Tuple[TriageResult, list]:
-    """Apply guardrails. Returns (result, list_of_override_notes)."""
+    """Apply guardrails. Returns (result, list_of_override_notes).
+
+    A HIGH severity alert - or any rule in HIGH_SEVERITY_RULES regardless of the severity string it was
+    stored with - can never be downgraded to LOW risk / LIKELY_FALSE_ALARM unless the vision model is at
+    least 80% sure it is a false alarm.
+    """
     overrides = []
     result.requires_human = True  # humans always decide; there is no auto-close path
 
     severity = alert.get("severity")
-    if severity == "HIGH":
+    if severity == "HIGH" or alert.get("rule_type") in HIGH_SEVERITY_RULES:
         fa = vision.false_alarm_likelihood if vision is not None else 0.0
-        if result.risk_level == "LOW" and fa < 0.8:
+        if result.risk_level == "LOW" and fa < FALSE_ALARM_OVERRIDE_THRESHOLD:
             result.risk_level = "MEDIUM"
             result.risk_score = max(result.risk_score, 0.5)
             overrides.append("GUARDRAIL_OVERRIDE: risk raised LOW->MEDIUM for HIGH severity alert")
-        if result.recommendation == "LIKELY_FALSE_ALARM" and fa < 0.8:
+        if result.recommendation == "LIKELY_FALSE_ALARM" and fa < FALSE_ALARM_OVERRIDE_THRESHOLD:
             result.recommendation = "NEEDS_REVIEW"
             overrides.append("GUARDRAIL_OVERRIDE: LIKELY_FALSE_ALARM->NEEDS_REVIEW for HIGH severity alert")
     return result, overrides

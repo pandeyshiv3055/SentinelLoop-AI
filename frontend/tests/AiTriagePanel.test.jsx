@@ -63,4 +63,38 @@ describe('AiTriagePanel', () => {
     render(<AiTriagePanel alertId={7} triage={TRIAGE} apiBase="http://api" onUseNote={() => {}} disabled />);
     expect(screen.queryByRole('button', { name: /use ai note/i })).not.toBeInTheDocument();
   });
+
+  it('shows the behavioral intent pill and the 1 -> 5 temporal progression', () => {
+    render(
+      <AiTriagePanel
+        alertId={7}
+        triage={{
+          ...TRIAGE,
+          behavioral_intent: 'weapon_or_sharp_object_held',
+          temporal_progression: 'Subject draws a knife between frames 2 and 4.',
+          vision_frames: 5,
+        }}
+        apiBase="http://api"
+        onUseNote={() => {}}
+      />
+    );
+    expect(screen.getByTestId('behavioral-intent-pill')).toHaveTextContent('Weapon / Sharp Object Held');
+    expect(screen.getByTestId('behavioral-intent-pill')).toHaveClass('tone-threat');
+    expect(screen.getByTestId('temporal-progression')).toHaveTextContent(/frames 1 → 5/i);
+    expect(screen.getByText(/5-frame sequence/i)).toBeInTheDocument();
+  });
+
+  it('renders benign intent in a non-threat tone and omits pills for legacy triage', () => {
+    const { rerender } = render(
+      <AiTriagePanel
+        alertId={7}
+        triage={{ ...TRIAGE, behavioral_intent: 'benign_normal_activity' }}
+        apiBase="http://api"
+        onUseNote={() => {}}
+      />
+    );
+    expect(screen.getByTestId('behavioral-intent-pill')).toHaveClass('tone-benign');
+    rerender(<AiTriagePanel alertId={7} triage={TRIAGE} apiBase="http://api" onUseNote={() => {}} />);
+    expect(screen.queryByTestId('behavioral-intent-pill')).not.toBeInTheDocument();
+  });
 });

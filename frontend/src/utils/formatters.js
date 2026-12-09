@@ -2,7 +2,37 @@ export const RULE_LABELS = {
   RESTRICTED_ZONE_INTRUSION: 'Restricted zone entry',
   LOITERING_DETECTED: 'Loitering detected',
   UNATTENDED_OBJECT: 'Unattended bag',
+  UNAUTHORIZED_GATE_ENTRY: 'Unauthorized gate entry',
+  WEAPON_DETECTED: 'Weapon / sharp object',
+  THEFT_DETECTED: 'Theft / asset removal',
+  FIGHTING_DETECTED: 'Fighting / assault',
 };
+
+// Order + short labels used by the live rule toggles
+export const RULE_TOGGLES = [
+  { key: 'UNAUTHORIZED_GATE_ENTRY', label: 'Gate Entry', severity: 'high' },
+  { key: 'WEAPON_DETECTED', label: 'Weapon/Sharp Object', severity: 'high' },
+  { key: 'THEFT_DETECTED', label: 'Theft/Asset Removal', severity: 'high' },
+  { key: 'FIGHTING_DETECTED', label: 'Fighting/Assault', severity: 'high' },
+  { key: 'RESTRICTED_ZONE_INTRUSION', label: 'Restricted Zone', severity: 'high' },
+  { key: 'UNATTENDED_OBJECT', label: 'Unattended Object', severity: 'high' },
+  { key: 'LOITERING_DETECTED', label: 'Loitering', severity: 'medium' },
+];
+
+export const BEHAVIORAL_INTENT_LABELS = {
+  authorized_entry: { label: 'Authorized Entry', tone: 'benign' },
+  unauthorized_or_forced_entry: { label: 'Unauthorized Gate Entry', tone: 'threat' },
+  weapon_or_sharp_object_held: { label: 'Weapon / Sharp Object Held', tone: 'threat' },
+  theft_or_unauthorized_removal: { label: 'Theft / Unauthorized Removal', tone: 'threat' },
+  physical_fighting_or_assault: { label: 'Physical Fighting', tone: 'threat' },
+  suspicious_loitering_or_unattended_bag: { label: 'Suspicious Loitering / Bag', tone: 'caution' },
+  benign_normal_activity: { label: 'Benign Normal Activity', tone: 'benign' },
+};
+
+export function formatBehavioralIntent(intent) {
+  if (!intent) return null;
+  return BEHAVIORAL_INTENT_LABELS[intent] || { label: String(intent).replace(/_/g, ' '), tone: 'caution' };
+}
 
 export const RULE_FIELD_LABELS = {
   loiter_seconds: { label: 'Loitering threshold', unit: 'sec', min: 1, max: 600, step: 1 },

@@ -18,7 +18,7 @@ import {
   reindexSopKnowledge,
   searchSopKnowledge,
 } from '../api/client';
-import { formatCameraSource, formatCurrency, formatRuleLabel } from '../utils/formatters';
+import { RULE_LABELS, formatCameraSource, formatCurrency, formatRuleLabel } from '../utils/formatters';
 
 export default function AiOpsPage() {
   const [telemetry, setTelemetry] = useState(null);
@@ -311,6 +311,21 @@ export default function AiOpsPage() {
             ) : (
               <p className="muted-note">Gateway health information unavailable.</p>
             )}
+
+            {Array.isArray(telemetry?.recent_errors) && telemetry.recent_errors.length > 0 && (
+              <div className="drift-list" aria-label="Recent gateway provider errors">
+                {telemetry.recent_errors.map((err, idx) => (
+                  <div key={`${err.created_at || idx}-${idx}`} className="drift-card flagged">
+                    <div className="drift-top">
+                      <strong>
+                        {err.task} · {err.model || 'gateway'}
+                      </strong>
+                    </div>
+                    <p className="drift-reco">{err.error_detail}</p>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </section>
 
@@ -357,9 +372,11 @@ export default function AiOpsPage() {
                   value={ragRuleType}
                   onChange={(e) => setRagRuleType(e.target.value)}
                 >
-                  <option value="RESTRICTED_ZONE_INTRUSION">Restricted zone entry</option>
-                  <option value="LOITERING_DETECTED">Loitering detected</option>
-                  <option value="UNATTENDED_OBJECT">Unattended bag</option>
+                  {Object.entries(RULE_LABELS).map(([key, label]) => (
+                    <option key={key} value={key}>
+                      {label}
+                    </option>
+                  ))}
                 </select>
               </div>
             </form>

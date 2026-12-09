@@ -13,12 +13,14 @@ from backend.ai.governance import audit
 from backend.ai.governance.policy import enforce, redact, sanitize_for_prompt
 from backend.ai.graph.state import TriageState
 from backend.ai.schemas import LLMTriageOutput, SopCitation, TriageResult, VisionFinding
-from backend.ai.vision import prepare_image_b64
+from backend.ai.vision import build_vision_messages, format_evidence, prepare_image_b64, prepare_temporal_grid
 from backend.config import get_settings
 from backend.database import SessionLocal
-from backend.models import AiTriage
+from backend.models import AiTriage, Alert
 
 logger = logging.getLogger("guardvision.graph")
+
+KEYFRAME_WAIT_SEC = 3.6
 
 Notifier = Callable[[dict], Awaitable[None]]
 _notifier: Optional[Notifier] = None
@@ -41,15 +43,46 @@ def _severity_fallback(alert: dict) -> Dict[str, Any]:
     }
 
 
+def _load_alert_metadata(alert_id) -> Optional[dict]:
+    db = SessionLocal()
+    try:
+        row = db.query(Alert).filter(Alert.id == int(alert_id)).first()
+        if row is None or not row.meta_json:
+            return None
+        return json.loads(row.meta_json)
+    except Exception:
+        return None
+    finally:
+        db.close()
+
+
 async def load_image(state: TriageState) -> dict:
+    """Temporal 5-keyframe grid when live keyframes exist, otherwise the single alert snapshot.
+
+    Both paths are face-blurred per frame and FAIL CLOSED (image_b64=None) if blurring cannot run.
+    The wait for post-trigger frames is an awaited thread wait: it never blocks the CV thread or event loop.
+    """
+    alert = state["alert"]
+    update: Dict[str, Any] = {}
+    if "metadata" not in alert and alert.get("id") is not None:
+        meta = await asyncio.to_thread(_load_alert_metadata, alert["id"])
+        if meta:
+            update["alert"] = {**alert, "metadata": meta}
     try:
         settings = get_settings()
-        url = state["alert"].get("thumbnail_url", "")
+        from backend import clip_recorder
+
+        frames = await clip_recorder.wait_for_keyframes(int(alert.get("id", 0)), timeout=KEYFRAME_WAIT_SEC)
+        if len(frames) >= 2:
+            b64 = await asyncio.to_thread(prepare_temporal_grid, frames, settings.FACE_BLUR_ENABLED)
+            # Fail closed: a blur failure on ANY frame yields None and we do NOT fall back to an image.
+            return {**update, "image_b64": b64, "temporal": b64 is not None, "vision_frames": len(frames) if b64 else 0}
+        url = alert.get("thumbnail_url", "")
         b64 = await asyncio.to_thread(prepare_image_b64, url, settings.FACE_BLUR_ENABLED)
-        return {"image_b64": b64}
+        return {**update, "image_b64": b64, "temporal": False, "vision_frames": 1 if b64 else 0}
     except Exception as exc:
         logger.warning("load_image failed: %s", exc)
-        return {"image_b64": None}
+        return {**update, "image_b64": None, "temporal": False, "vision_frames": 0}
 
 
 async def vision_verify(state: TriageState) -> dict:
@@ -57,20 +90,7 @@ async def vision_verify(state: TriageState) -> dict:
     if not b64:
         return {"vision": None}
     alert = state["alert"]
-    text = prompts.VISION_PROMPT.format(
-        rule_type=alert.get("rule_type", ""),
-        summary=sanitize_for_prompt(alert.get("summary", "")),
-    )
-    messages = [
-        {"role": "system", "content": prompts.SYSTEM_GUARD},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": text},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-            ],
-        },
-    ]
+    messages = build_vision_messages(alert, b64, temporal=bool(state.get("temporal")))
     res = await get_gateway().complete("vision", messages, VisionFinding, alert_id=alert.get("id"))
     if res.parsed is None:
         return {"vision": None, "degraded": True}
@@ -105,7 +125,8 @@ async def risk_score(state: TriageState) -> dict:
         created_at=alert.get("created_at"),
         confidence=alert.get("confidence"),
         summary=sanitize_for_prompt(alert.get("summary", "")),
-        vision=sanitize_for_prompt(json.dumps(vision) if vision else "none", 600),
+        evidence=sanitize_for_prompt(format_evidence(alert), 400),
+        vision=sanitize_for_prompt(json.dumps(vision) if vision else "none", 900),
         policy=policy_txt,
     )
     messages = [
@@ -137,7 +158,13 @@ async def risk_score(state: TriageState) -> dict:
         rationale=(out.get("rationale") or "")[:400],
         drafted_manager_note=out.get("drafted_manager_note", ""),
         sop_citations=[SopCitation(**c) for c in citations],
-        scene_description=(vision or {}).get("scene_description", ""),
+        scene_description=(vision or {}).get("scene_summary") or (vision or {}).get("scene_description", ""),
+        behavioral_intent=(vision or {}).get("behavioral_intent"),
+        temporal_progression=(vision or {}).get("temporal_progression", "") or "",
+        primary_subject_description=(vision or {}).get("primary_subject_description", "") or "",
+        corroborates_rule=(vision or {}).get("corroborates_rule"),
+        vision_confidence=(vision or {}).get("confidence") if vision else None,
+        vision_frames=int(state.get("vision_frames") or 0) if vision else 0,
         model_used=model,
         prompt_version=f"{prompts.PROMPT_VERSION_VISION}+{prompts.PROMPT_VERSION_TRIAGE}",
         degraded=degraded,

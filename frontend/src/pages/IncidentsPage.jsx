@@ -339,6 +339,10 @@ export default function IncidentsPage({
             aria-label="Filter by rule"
           >
             <option value="ALL">All rules</option>
+            <option value="UNAUTHORIZED_GATE_ENTRY">Unauthorized gate entry</option>
+            <option value="WEAPON_DETECTED">Weapon / sharp object</option>
+            <option value="THEFT_DETECTED">Theft / asset removal</option>
+            <option value="FIGHTING_DETECTED">Fighting / assault</option>
             <option value="RESTRICTED_ZONE_INTRUSION">Restricted zone entry</option>
             <option value="LOITERING_DETECTED">Loitering detected</option>
             <option value="UNATTENDED_OBJECT">Unattended bag</option>

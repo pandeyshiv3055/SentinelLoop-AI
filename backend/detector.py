@@ -28,10 +28,33 @@ if "YOLO_CONFIG_DIR" not in os.environ:
 
 from ultralytics import YOLO
 
+import json
+from collections import defaultdict
+from datetime import datetime
+
+from backend.behavior import (
+    AssetObservation,
+    AssetZoneMonitor,
+    FightDetector,
+    PersistenceCounter,
+    PersonPose,
+    box_center,
+    box_wh,
+    boxes_intersect,
+    expand_box,
+    foot_point,
+    iou,
+    schedule_active,
+    to_pixels,
+    tripwire_crossing,
+    tripwire_normal,
+    weapon_hand_check,
+)
 from backend.clip_recorder import ClipRecorder
 from backend.database import SessionLocal
-from backend.models import Alert
+from backend.models import ALL_RULE_TYPES, Alert
 from backend.schemas import AlertResponse
+from backend.zones import DEFAULT_SOURCE_KEY, load_enabled_rules, load_zone_dicts, source_key_for
 
 logger = logging.getLogger(__name__)
 
@@ -43,11 +66,45 @@ DEFAULT_NORMALIZED_ZONE: List[Tuple[float, float]] = [
 ]
 
 PERSON_CLASS_ID = 0
+# COCO classes inspected by the primary full-frame detector
+COCO_NAMES: Dict[int, str] = {
+    0: "person",
+    24: "backpack",
+    26: "handbag",
+    28: "suitcase",
+    34: "baseball bat",
+    39: "bottle",
+    43: "knife",
+    63: "laptop",
+    67: "cell phone",
+    76: "scissors",
+}
 BAG_CLASS_NAMES: Dict[int, str] = {
     24: "Backpack",
     28: "Suitcase",
 }
-MONITORED_CLASSES: List[int] = [PERSON_CLASS_ID, 24, 28]
+ASSET_CLASS_IDS = {24, 26, 28, 63, 67}
+DEFAULT_ASSET_CLASSES = ["laptop", "backpack", "handbag", "suitcase", "cell phone"]
+# Out-of-the-box weapon fallback when models/weapon_detector.pt is absent
+COCO_WEAPON_CLASSES: Dict[int, str] = {34: "baseball bat", 43: "knife", 76: "scissors"}
+MONITORED_CLASSES: List[int] = sorted(COCO_NAMES)
+
+WEAPON_CONF = 0.35
+WEAPON_CROP_PAD = 0.15
+WEAPON_CROP_IMGSZ = 416
+WEAPON_PERSISTENCE_FRAMES = 3
+MAX_WEAPON_CROPS = 6
+POSE_CONF = 0.35
+POSE_MATCH_IOU = 0.3
+POSE_STALE_SEC = 0.5
+
+# BGR colours
+COLOR_RESTRICTED = (37, 99, 235)
+COLOR_ALARM = (38, 38, 220)
+COLOR_TRIPWIRE = (0, 176, 255)  # amber
+COLOR_TRIPWIRE_ARROW = (255, 212, 34)  # cyan
+COLOR_ASSET = (129, 185, 16)  # emerald
+COLOR_WEAPON = (0, 0, 255)
 
 
 def render_diagnostic_jpeg(
@@ -238,12 +295,20 @@ def _open_video_capture(
 
 class VideoMonitorService:
     """
-    Threaded real-time YOLO + ByteTrack + PolygonZone anomaly detection service.
-    Implements:
-      1. RESTRICTED_ZONE_INTRUSION (High): person inside polygon >= 5 consecutive frames
+    Threaded real-time two-stage surveillance service (Stage 1 = fast edge CV).
+
+    Models: primary COCO detector (yolo26n.pt / yolo11n.pt) + ByteTrack, optional pose estimator
+    (yolo11n-pose.pt) and optional custom weapon detector (models/weapon_detector.pt).
+
+    Rules (all toggleable live):
+      1. RESTRICTED_ZONE_INTRUSION (High): person inside a restricted polygon >= min_frames consecutive frames
       2. LOITERING_DETECTED (Medium): person visible > loiter_threshold_sec (default 10s)
       3. UNATTENDED_OBJECT (High): backpack/suitcase > 8s with all persons > 180px away
-    Enforces a 20-second cooldown per (rule_type, tracker_id).
+      4. UNAUTHORIZED_GATE_ENTRY (High): foot anchor crosses a directional tripwire IN while its schedule is active
+      5. WEAPON_DETECTED (High): weapon/sharp object near a wrist on person crops, persistent >= 3 inspections
+      6. THEFT_DETECTED (High): protected asset vanishes and the bound person leaves / crosses a tripwire
+      7. FIGHTING_DETECTED (High): proximate persons with sustained wrist-velocity spikes or a knockdown
+    Enforces a cooldown per (rule_type, tracker_id). Heavy work (LLM/VLM) never happens on this thread.
     """
 
     def __init__(
@@ -258,6 +323,11 @@ class VideoMonitorService:
         self._model: Optional[YOLO] = None
         self._model_name: str = "unloaded"
         self._model_lock = threading.Lock()
+        self._pose_model: Optional[YOLO] = None
+        self._pose_model_name: str = "disabled"
+        self._weapon_model: Optional[YOLO] = None
+        self._weapon_model_name: str = "coco-fallback"
+        self._aux_models_attempted = False
 
         self._thread: Optional[threading.Thread] = None
         self._current_stop_event: threading.Event = threading.Event()
@@ -279,6 +349,12 @@ class VideoMonitorService:
         self.zone_consecutive_threshold: int = 5
         self.cooldown_seconds: float = 20.0
         self.normalized_zone: List[Tuple[float, float]] = list(DEFAULT_NORMALIZED_ZONE)
+        self.enabled_rules: Dict[str, bool] = {r: True for r in ALL_RULE_TYPES}
+
+        # Interactive zones (live-reloadable from the REST API thread)
+        self._zones_lock = threading.Lock()
+        self._zone_defs: List[dict] = []
+        self._zones_version: int = 0
 
         # Rule state dictionaries
         self.zone_consecutive_counts: Dict[int, int] = {}
@@ -288,12 +364,24 @@ class VideoMonitorService:
         self.bag_unattended_since: Dict[int, float] = {}
         self.bag_last_seen: Dict[int, float] = {}
         self.last_alert_time: Dict[Tuple[str, int], float] = {}
+        self.prev_foot: Dict[int, Tuple[float, float]] = {}
+        # tid -> (keypoints[17,2], kp_conf[17], box_center_at_estimate, ts, frame_index)
+        self.pose_cache: Dict[int, tuple] = {}
+        self.weapon_hits = PersistenceCounter(required=WEAPON_PERSISTENCE_FRAMES)
+        self.fight_detector = FightDetector()
+        self.asset_monitors: Dict[int, AssetZoneMonitor] = {}
+        self.tripwire_flash: Dict[int, Tuple[float, str]] = {}
+        self.asset_alarm_until: Dict[int, float] = {}
+        self._weapon_overlay: List[Tuple[tuple, str, int]] = []
+        self._weapon_overlay_ts: float = 0.0
+        self._frame_index: int = 0
 
         # Latest MJPEG frame buffer
         self._frame_lock = threading.Lock()
         self._latest_jpeg: Optional[bytes] = None
         self._frame_seq: int = 0
 
+    # ------------------------------------------------------------------ state
     def _reset_tracking_state(self) -> None:
         self.zone_consecutive_counts.clear()
         self.zone_entry_timestamps.clear()
@@ -302,6 +390,15 @@ class VideoMonitorService:
         self.bag_unattended_since.clear()
         self.bag_last_seen.clear()
         self.last_alert_time.clear()
+        self.prev_foot.clear()
+        self.pose_cache.clear()
+        self.weapon_hits.counts.clear()
+        self.fight_detector.reset()
+        for mon in self.asset_monitors.values():
+            mon.reset()
+        self.tripwire_flash.clear()
+        self.asset_alarm_until.clear()
+        self._weapon_overlay = []
 
     def _load_model(self) -> YOLO:
         with self._model_lock:
@@ -317,6 +414,64 @@ class VideoMonitorService:
                 self._model_name = "yolo11n.pt"
             logger.info("Loaded YOLO model: %s", self._model_name)
             return self._model
+
+    def _load_aux_models(self) -> None:
+        """Pose + custom weapon weights. Missing/offline weights are logged, never fatal."""
+        with self._model_lock:
+            if self._aux_models_attempted:
+                return
+            self._aux_models_attempted = True
+            pose_path = os.getenv("POSE_MODEL_PATH", "yolo11n-pose.pt")
+            try:
+                self._pose_model = YOLO(pose_path)
+                self._pose_model_name = os.path.basename(pose_path)
+                logger.info("Loaded pose model: %s", self._pose_model_name)
+            except Exception as exc:
+                self._pose_model = None
+                self._pose_model_name = "unavailable"
+                logger.warning(
+                    "Pose model '%s' unavailable (%s). FIGHTING_DETECTED disabled and weapon checks use the "
+                    "torso-region fallback. Run scripts/download_models.py to fetch it.",
+                    pose_path,
+                    exc,
+                )
+            weapon_path = os.getenv("WEAPON_MODEL_PATH", os.path.join("models", "weapon_detector.pt"))
+            if os.path.isfile(weapon_path):
+                try:
+                    self._weapon_model = YOLO(weapon_path)
+                    self._weapon_model_name = os.path.basename(weapon_path)
+                    logger.info("Loaded custom weapon detector %s classes=%s", weapon_path, self._weapon_model.names)
+                except Exception as exc:
+                    self._weapon_model = None
+                    self._weapon_model_name = "coco-fallback"
+                    logger.warning("Weapon detector '%s' failed to load (%s); using COCO fallback.", weapon_path, exc)
+            else:
+                self._weapon_model = None
+                self._weapon_model_name = "coco-fallback"
+
+    def rule_enabled(self, rule_type: str) -> bool:
+        return bool(self.enabled_rules.get(rule_type, True))
+
+    def set_enabled_rules(self, enabled: Dict[str, bool]) -> None:
+        merged = dict(self.enabled_rules)
+        merged.update({k: bool(v) for k, v in (enabled or {}).items() if k in ALL_RULE_TYPES})
+        self.enabled_rules = merged  # atomic swap; read lock-free by the CV thread
+
+    def reload_zones(self, zones: Optional[List[dict]] = None) -> int:
+        """Reload interactive zones for the current source (called by the REST API; no camera restart)."""
+        if zones is None:
+            key = source_key_for(self._source) if self._source else DEFAULT_SOURCE_KEY
+            zones = load_zone_dicts(key)
+        with self._zones_lock:
+            self._zone_defs = [z for z in zones if z.get("enabled", True)]
+            self._zones_version += 1
+            count = len(self._zone_defs)
+        logger.info("Reloaded %d camera zone(s) for source '%s'", count, self._source or DEFAULT_SOURCE_KEY)
+        return count
+
+    def get_zone_defs(self) -> List[dict]:
+        with self._zones_lock:
+            return list(self._zone_defs)
 
     @staticmethod
     def _format_source_label(source: str) -> str:
@@ -417,6 +572,8 @@ class VideoMonitorService:
                 self.running = True
 
             self._reset_tracking_state()
+            self.set_enabled_rules(load_enabled_rules())
+            self.reload_zones()
             self.clip_recorder.clear()
             self._publish_status_frame(
                 "Initializing GuardVision AI Stream...",
@@ -449,7 +606,7 @@ class VideoMonitorService:
         thread = self._thread
         with self._state_lock:
             active = bool(self.running and thread is not None and thread.is_alive())
-            return {
+            status = {
                 "running": active,
                 "source": self._source,
                 "fps": round(self._fps, 1) if active else 0.0,
@@ -457,6 +614,15 @@ class VideoMonitorService:
                 "loiter_seconds": self.loiter_threshold_sec,
                 "error": self._last_error,
             }
+        status["source_key"] = source_key_for(self._source) if self._source else DEFAULT_SOURCE_KEY
+        status["zones_active"] = len(self.get_zone_defs())
+        status["models"] = {
+            "detector": self._model_name,
+            "pose": self._pose_model_name,
+            "weapon": self._weapon_model_name,
+        }
+        status["enabled_rules"] = dict(self.enabled_rules)
+        return status
 
     @property
     def is_running(self) -> bool:
@@ -533,11 +699,14 @@ class VideoMonitorService:
         summary: str,
         now_ts: float,
         annotated_frame: np.ndarray,
-    ) -> None:
+        metadata: Optional[dict] = None,
+    ) -> Optional[int]:
+        if not self.rule_enabled(rule_type):
+            return None
         cooldown_key = (rule_type, int(tracker_id))
         last_ts = self.last_alert_time.get(cooldown_key)
         if last_ts is not None and (now_ts - last_ts) < self.cooldown_seconds:
-            return
+            return None
 
         self.last_alert_time[cooldown_key] = now_ts
 
@@ -553,6 +722,7 @@ class VideoMonitorService:
                 thumbnail_url="",
                 clip_url=None,
                 status="PENDING",
+                meta_json=json.dumps(metadata, default=str) if metadata else None,
             )
             db.add(alert)
             db.flush()  # Assign primary key ID prior to writing thumbnail
@@ -565,10 +735,12 @@ class VideoMonitorService:
         except Exception as exc:
             logger.exception("Failed persisting new alert (%s): %s", rule_type, exc)
             db.rollback()
-            return
+            return None
         finally:
             db.close()
 
+        if metadata:
+            alert_payload["metadata"] = metadata  # extra context for the AI worker + UI (not in REST shape)
         logger.info(
             "Triggered %s [%s] for tracker #%s -> Alert #%s",
             rule_type,
@@ -576,12 +748,14 @@ class VideoMonitorService:
             tracker_id,
             alert_id,
         )
-        self._emit_event("NEW_ALERT", alert_payload)
+        # Register keyframe capture BEFORE notifying so the AI worker can wait for t+1.5s / t+3.0s frames.
         self.clip_recorder.start_clip_recording(
             alert_id=alert_id,
             trigger_bgr=annotated_frame,
             on_clip_ready=self._handle_clip_ready,
         )
+        self._emit_event("NEW_ALERT", alert_payload)
+        return alert_id
 
     def _prune_stale_state(self, now_ts: float, stale_after: float = 5.0) -> None:
         stale_persons = [
@@ -592,6 +766,9 @@ class VideoMonitorService:
             self.person_first_seen.pop(tid, None)
             self.zone_consecutive_counts.pop(tid, None)
             self.zone_entry_timestamps.pop(tid, None)
+            self.prev_foot.pop(tid, None)
+            self.pose_cache.pop(tid, None)
+        self.weapon_hits.discard(stale_persons)
 
         stale_bags = [
             tid for tid, seen_ts in self.bag_last_seen.items() if (now_ts - seen_ts) > stale_after
@@ -604,6 +781,564 @@ class VideoMonitorService:
     def _point_in_polygon(polygon_px: np.ndarray, pt: Tuple[float, float]) -> bool:
         return cv2.pointPolygonTest(polygon_px, (float(pt[0]), float(pt[1])), False) >= 0
 
+    # ------------------------------------------------------------------ geometry
+    def _build_geometry(self, zone_defs: List[dict], w: int, h: int) -> dict:
+        restricted: List[dict] = []
+        tripwires: List[dict] = []
+        assets: List[dict] = []
+        for z in zone_defs:
+            pts = z.get("points") or []
+            meta = z.get("meta") or {}
+            zt = z.get("zone_type")
+            try:
+                if zt == "RESTRICTED_POLYGON" and len(pts) >= 3:
+                    restricted.append(
+                        {
+                            "zone": z,
+                            "poly": to_pixels(pts, w, h),
+                            "min_frames": int(meta.get("min_frames", self.zone_consecutive_threshold)),
+                        }
+                    )
+                elif zt == "TRIPWIRE" and len(pts) >= 2:
+                    tripwires.append(
+                        {
+                            "zone": z,
+                            "p1": (float(pts[0][0]) * w, float(pts[0][1]) * h),
+                            "p2": (float(pts[1][0]) * w, float(pts[1][1]) * h),
+                            "in_side": str(meta.get("in_side", "right")).lower(),
+                        }
+                    )
+                elif zt == "ASSET_ZONE" and len(pts) >= 3:
+                    assets.append({"zone": z, "poly": to_pixels(pts, w, h)})
+            except Exception as exc:
+                logger.warning("Skipping malformed zone %s: %s", z.get("id"), exc)
+        if not zone_defs:
+            # No zones configured at all (or DB unavailable): keep the classic single restricted polygon.
+            restricted.append(
+                {
+                    "zone": {"id": 0, "name": "Restricted Zone A", "schedule_mode": "ALWAYS", "active_hours": {}},
+                    "poly": to_pixels(self.normalized_zone, w, h),
+                    "min_frames": self.zone_consecutive_threshold,
+                }
+            )
+        monitors: Dict[int, AssetZoneMonitor] = {}
+        for a in assets:
+            z = a["zone"]
+            meta = z.get("meta") or {}
+            monitors[int(z["id"])] = AssetZoneMonitor(
+                zone_id=int(z["id"]),
+                name=z.get("name", "Protected Asset Area"),
+                polygon_px=a["poly"],
+                monitored_classes=meta.get("monitored_classes") or DEFAULT_ASSET_CLASSES,
+                grace_seconds=float(meta.get("grace_seconds", 3.0)),
+                cooldown_seconds=self.cooldown_seconds,
+            )
+        self.asset_monitors = monitors
+        return {"restricted": restricted, "tripwires": tripwires, "assets": assets}
+
+    # ------------------------------------------------------------------ models
+    def _update_pose(self, frame: np.ndarray, persons: Dict[int, tuple], now_ts: float) -> None:
+        try:
+            res = self._pose_model.predict(source=frame, conf=POSE_CONF, verbose=False)[0]
+        except Exception as exc:
+            logger.warning("Pose inference failed: %s", exc)
+            return
+        if res.keypoints is None or res.boxes is None or len(res.boxes) == 0:
+            return
+        pboxes = res.boxes.xyxy.cpu().numpy()
+        kxy = res.keypoints.xy.cpu().numpy()
+        kconf = (
+            res.keypoints.conf.cpu().numpy()
+            if res.keypoints.conf is not None
+            else np.ones(kxy.shape[:2], dtype=np.float32)
+        )
+        candidates = []
+        for tid, box in persons.items():
+            for j, pb in enumerate(pboxes):
+                score = iou(box, tuple(float(v) for v in pb))
+                if score >= POSE_MATCH_IOU:
+                    candidates.append((score, tid, j))
+        used_t, used_j = set(), set()
+        for score, tid, j in sorted(candidates, reverse=True):
+            if tid in used_t or j in used_j:
+                continue
+            used_t.add(tid)
+            used_j.add(j)
+            self.pose_cache[tid] = (kxy[j].copy(), kconf[j].copy(), box_center(persons[tid]), now_ts, self._frame_index)
+
+    def _poses_for(self, persons: Dict[int, tuple], now_ts: float) -> Dict[int, PersonPose]:
+        poses: Dict[int, PersonPose] = {}
+        for tid, box in persons.items():
+            cached = self.pose_cache.get(tid)
+            if cached is None or (now_ts - cached[3]) > POSE_STALE_SEC:
+                poses[tid] = PersonPose(box=box, fresh=False)
+                continue
+            kps, kconf, (cx0, cy0), _, frame_idx = cached
+            cx, cy = box_center(box)
+            shifted = kps + np.array([cx - cx0, cy - cy0], dtype=np.float32)  # carry pose with the track
+            poses[tid] = PersonPose(box=box, keypoints=shifted, kp_conf=kconf, fresh=(frame_idx == self._frame_index))
+        return poses
+
+    def _weapon_pass(self, frame: np.ndarray, raw_detections: sv.Detections, persons: Dict[int, tuple]):
+        """Two-pass inspection: weapon detector on padded person crops (+ full-frame COCO weapon boxes)."""
+        fh, fw = frame.shape[:2]
+        ordered = sorted(persons.items(), key=lambda kv: box_wh(kv[1])[0] * box_wh(kv[1])[1], reverse=True)
+        crops, offsets, inspected = [], [], []
+        for tid, box in ordered[:MAX_WEAPON_CROPS]:
+            x1, y1, x2, y2 = (int(v) for v in expand_box(box, WEAPON_CROP_PAD, (fw, fh)))
+            inspected.append(tid)
+            if x2 - x1 < 16 or y2 - y1 < 16:
+                continue
+            crops.append(np.ascontiguousarray(frame[y1:y2, x1:x2]))
+            offsets.append((x1, y1))
+        weapons: List[Tuple[tuple, str, float]] = []
+        if crops:
+            try:
+                if self._weapon_model is not None:
+                    results = self._weapon_model.predict(
+                        source=crops, conf=WEAPON_CONF, imgsz=WEAPON_CROP_IMGSZ, verbose=False
+                    )
+                    names = self._weapon_model.names or {}
+                else:
+                    results = self._model.predict(
+                        source=crops,
+                        conf=WEAPON_CONF,
+                        classes=list(COCO_WEAPON_CLASSES),
+                        imgsz=WEAPON_CROP_IMGSZ,
+                        verbose=False,
+                    )
+                    names = COCO_WEAPON_CLASSES
+                for res, (ox, oy) in zip(results, offsets):
+                    if res.boxes is None or len(res.boxes) == 0:
+                        continue
+                    for b, c, k in zip(
+                        res.boxes.xyxy.cpu().numpy(),
+                        res.boxes.conf.cpu().numpy(),
+                        res.boxes.cls.cpu().numpy().astype(int),
+                    ):
+                        label = str(names.get(int(k), k)) if isinstance(names, dict) else str(k)
+                        if label.lower() == "person":
+                            continue
+                        weapons.append(((b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy), label, float(c)))
+            except Exception as exc:
+                logger.warning("Weapon crop inference failed: %s", exc)
+        if raw_detections is not None and len(raw_detections) > 0:
+            for i in range(len(raw_detections)):
+                cls_id = int(raw_detections.class_id[i])
+                conf = float(raw_detections.confidence[i]) if raw_detections.confidence is not None else 0.0
+                if cls_id in COCO_WEAPON_CLASSES and conf >= WEAPON_CONF:
+                    weapons.append((tuple(float(v) for v in raw_detections.xyxy[i]), COCO_WEAPON_CLASSES[cls_id], conf))
+        return inspected, weapons
+
+    # ------------------------------------------------------------------ per-frame analysis
+    def _analyze_frame(
+        self,
+        frame: np.ndarray,
+        raw_detections: sv.Detections,
+        detections: sv.Detections,
+        geometry: dict,
+        now_ts: float,
+        fps: float,
+    ) -> dict:
+        pending: List[Tuple[str, str, int, float, str, dict]] = []
+        tags: Dict[int, List[str]] = defaultdict(list)
+        bag_labels: Dict[int, str] = {}
+        persons: Dict[int, tuple] = {}
+        person_conf: Dict[int, float] = {}
+        asset_obs: List[AssetObservation] = []
+        intruded_zone_ids = set()
+        active_track_count = 0
+
+        has_tracks = detections.tracker_id is not None and len(detections) > 0
+        if has_tracks:
+            for idx in range(len(detections)):
+                raw_tid = detections.tracker_id[idx]
+                if raw_tid is None:
+                    continue
+                active_track_count += 1
+                cls_id = int(detections.class_id[idx])
+                box = tuple(float(v) for v in detections.xyxy[idx])
+                conf = float(detections.confidence[idx]) if detections.confidence is not None else 0.0
+                if cls_id == PERSON_CLASS_ID:
+                    persons[int(raw_tid)] = box
+                    person_conf[int(raw_tid)] = conf
+                elif cls_id in ASSET_CLASS_IDS:
+                    asset_obs.append(AssetObservation(COCO_NAMES[cls_id], box_center(box)))
+        person_centers = [box_center(b) for b in persons.values()]
+
+        # ---- Pose (even frames) / weapons (odd frames): spreads the extra inference load
+        need_pose = self._pose_model is not None and persons and (
+            self.rule_enabled("WEAPON_DETECTED") or self.rule_enabled("FIGHTING_DETECTED")
+        )
+        if need_pose and self._frame_index % 2 == 0:
+            self._update_pose(frame, persons, now_ts)
+        poses = self._poses_for(persons, now_ts)
+
+        if self.rule_enabled("WEAPON_DETECTED") and persons and self._frame_index % 2 == 1:
+            inspected, weapons = self._weapon_pass(frame, raw_detections, persons)
+            overlay = []
+            for tid in inspected:
+                pbox = persons[tid]
+                region = expand_box(pbox, WEAPON_CROP_PAD)
+                best = None
+                for wbox, label, wconf in weapons:
+                    if not boxes_intersect(wbox, region):
+                        continue
+                    pose = poses.get(tid)
+                    near, dist, method = weapon_hand_check(
+                        wbox, pbox, pose.keypoints if pose else None, pose.kp_conf if pose else None
+                    )
+                    if near and (best is None or dist < best[1]):
+                        best = (label, dist, wconf, method, wbox)
+                count = self.weapon_hits.update(tid, best is not None)
+                if best is None:
+                    continue
+                overlay.append((best[4], best[0], tid))
+                tags[tid].append(f"{best[0].upper()} {count}/{WEAPON_PERSISTENCE_FRAMES}")
+                if count >= WEAPON_PERSISTENCE_FRAMES:
+                    label, dist, wconf, method, _ = best
+                    summary = (
+                        f"Person #{tid} appears to be holding a {label} "
+                        f"({dist:.0f}px from {'wrist' if method == 'wrist' else 'hand/arm region'}, "
+                        f"{count} consecutive inspections)."
+                    )
+                    pending.append(
+                        (
+                            "WEAPON_DETECTED",
+                            "HIGH",
+                            tid,
+                            max(wconf, person_conf.get(tid, 0.0)),
+                            summary,
+                            {
+                                "weapon_class": label,
+                                "wrist_proximity_px": round(dist, 1),
+                                "tracker_id": tid,
+                                "proximity_method": method,
+                                "weapon_model": self._weapon_model_name,
+                            },
+                        )
+                    )
+            self._weapon_overlay = overlay
+            self._weapon_overlay_ts = now_ts
+
+        # ---- Tripwires (directional gate entry)
+        crossers = set()
+        for tid, box in persons.items():
+            cur = foot_point(box)
+            prev = self.prev_foot.get(tid)
+            for tw in geometry["tripwires"]:
+                direction = tripwire_crossing(prev, cur, tw["p1"], tw["p2"], tw["in_side"])
+                if direction is None:
+                    continue
+                zone = tw["zone"]
+                crossers.add(tid)
+                self.tripwire_flash[int(zone.get("id", 0))] = (now_ts, direction)
+                tags[tid].append(f"GATE {direction}")
+                mode = zone.get("schedule_mode", "ALWAYS")
+                hours = zone.get("active_hours") or {}
+                if direction == "IN" and schedule_active(mode, hours, datetime.now()):
+                    window = "" if mode == "ALWAYS" else f" during restricted hours ({hours.get('start', '18:00')}-{hours.get('end', '08:00')})"
+                    summary = f"Person #{tid} crossed gate tripwire '{zone.get('name', 'Gate')}' in the ENTRY (IN) direction{window}."
+                    pending.append(
+                        (
+                            "UNAUTHORIZED_GATE_ENTRY",
+                            "HIGH",
+                            tid,
+                            person_conf.get(tid, 0.0),
+                            summary,
+                            {"zone_name": zone.get("name"), "direction": "IN", "schedule_mode": mode},
+                        )
+                    )
+            self.prev_foot[tid] = cur
+
+        # ---- Restricted polygons + loitering
+        persons_in_zone = set()
+        for tid, box in persons.items():
+            cx, cy = box_center(box)
+            foot = foot_point(box)
+            if tid not in self.person_first_seen:
+                self.person_first_seen[tid] = now_ts
+            self.person_last_seen[tid] = now_ts
+            dwell_total = now_ts - self.person_first_seen[tid]
+            tags[tid].insert(0, f"{dwell_total:.1f}s")
+
+            hit = None
+            for rz in geometry["restricted"]:
+                zone = rz["zone"]
+                if not schedule_active(zone.get("schedule_mode", "ALWAYS"), zone.get("active_hours"), datetime.now()):
+                    continue
+                if self._point_in_polygon(rz["poly"], (cx, cy)) or self._point_in_polygon(rz["poly"], foot):
+                    hit = rz
+                    break
+            if hit is not None:
+                persons_in_zone.add(tid)
+                consec = self.zone_consecutive_counts.get(tid, 0) + 1
+                self.zone_consecutive_counts[tid] = consec
+                self.zone_entry_timestamps.setdefault(tid, now_ts)
+                zone_dwell = now_ts - self.zone_entry_timestamps[tid]
+                if consec >= hit["min_frames"]:
+                    intruded_zone_ids.add(int(hit["zone"].get("id", 0)))
+                    tags[tid].append("INTRUSION")
+                    zname = hit["zone"].get("name", "Restricted Zone A")
+                    summary = (
+                        f"Person #{tid} entered {zname} and remained for "
+                        f"{max(zone_dwell, consec / 15.0):.1f}s ({consec} consecutive frames)."
+                    )
+                    pending.append(
+                        (
+                            "RESTRICTED_ZONE_INTRUSION",
+                            "HIGH",
+                            tid,
+                            person_conf.get(tid, 0.0),
+                            summary,
+                            {"zone_name": zname, "consecutive_frames": consec},
+                        )
+                    )
+                else:
+                    tags[tid].append(f"ZONE {consec}/{hit['min_frames']}f")
+
+            if dwell_total >= self.loiter_threshold_sec:
+                tags[tid].append("LOITERING")
+                summary = (
+                    f"Person #{tid} remained in the monitored scene for "
+                    f"{dwell_total:.1f}s (threshold: {self.loiter_threshold_sec:.0f}s)."
+                )
+                pending.append(
+                    ("LOITERING_DETECTED", "MEDIUM", tid, person_conf.get(tid, 0.0), summary, {"dwell_seconds": round(dwell_total, 1)})
+                )
+
+        for tracked_pid in list(self.zone_consecutive_counts.keys()):
+            if tracked_pid not in persons_in_zone:
+                self.zone_consecutive_counts[tracked_pid] = 0
+                self.zone_entry_timestamps.pop(tracked_pid, None)
+
+        # ---- Unattended bags
+        if has_tracks:
+            for idx in range(len(detections)):
+                cls_id = int(detections.class_id[idx])
+                raw_tid = detections.tracker_id[idx]
+                if raw_tid is None or cls_id not in BAG_CLASS_NAMES:
+                    continue
+                tid = int(raw_tid)
+                conf = float(detections.confidence[idx]) if detections.confidence is not None else 0.0
+                cx, cy = box_center(tuple(float(v) for v in detections.xyxy[idx]))
+                bag_name = BAG_CLASS_NAMES[cls_id]
+                self.bag_last_seen[tid] = now_ts
+                min_dist = min((math.hypot(cx - px, cy - py) for (px, py) in person_centers), default=float("inf"))
+                if min_dist > self.unattended_distance_px:
+                    self.bag_unattended_since.setdefault(tid, now_ts)
+                    unattended_sec = now_ts - self.bag_unattended_since[tid]
+                    if unattended_sec >= self.unattended_threshold_sec:
+                        dist_label = (
+                            "no person in scene" if math.isinf(min_dist) else f"nearest person {min_dist:.0f}px away"
+                        )
+                        summary = (
+                            f"Unattended {bag_name.lower()} #{tid} detected for "
+                            f"{unattended_sec:.1f}s ({dist_label}, threshold >180px)."
+                        )
+                        pending.append(
+                            ("UNATTENDED_OBJECT", "HIGH", tid, conf, summary, {"object_class": bag_name.lower()})
+                        )
+                        bag_labels[tid] = f"#{tid} {bag_name} {conf:.0%} [UNATTENDED {unattended_sec:.1f}s]"
+                    else:
+                        bag_labels[tid] = f"#{tid} {bag_name} {conf:.0%} [Alone {unattended_sec:.1f}s]"
+                else:
+                    self.bag_unattended_since.pop(tid, None)
+                    bag_labels[tid] = f"#{tid} {bag_name} {conf:.0%} [Attended]"
+
+        # ---- Protected asset zones (theft)
+        for zid, mon in self.asset_monitors.items():
+            for ev in mon.update(now_ts, asset_obs, persons, crossers):
+                self.asset_alarm_until[zid] = now_ts + 4.0
+                suspect = int(ev["suspect_tracker_id"])
+                how = {
+                    "crossed_tripwire": "crossed a gate tripwire",
+                    "moved_away": "moved away from the zone",
+                    "left_camera_view": "left the camera view",
+                }.get(ev["exit_mode"], ev["exit_mode"])
+                summary = (
+                    f"Protected {ev['missing_asset']} disappeared from '{ev['zone_name']}' and person #{suspect} "
+                    f"(last near the zone) {how} {ev['seconds_since_removal']:.1f}s later."
+                )
+                pending.append(
+                    (
+                        "THEFT_DETECTED",
+                        "HIGH",
+                        suspect,
+                        max(person_conf.get(suspect, 0.0), 0.6),
+                        summary,
+                        {
+                            "zone_name": ev["zone_name"],
+                            "missing_asset": ev["missing_asset"],
+                            "suspect_tracker_id": suspect,
+                            "exit_mode": ev["exit_mode"],
+                        },
+                    )
+                )
+
+        # ---- Fighting / assault (pose kinematics)
+        if self.rule_enabled("FIGHTING_DETECTED") and self._pose_model is not None and persons:
+            for ev in self.fight_detector.update(now_ts, poses, fps=fps if fps > 0 else 24.0):
+                ti, tj = ev["involved_trackers"]
+                for t in (ti, tj):
+                    tags[t].append("FIGHT")
+                summary = (
+                    f"Possible physical altercation between person #{ti} and person #{tj} "
+                    f"(peak wrist speed {ev['peak_wrist_velocity']:.1f} body-heights/s, "
+                    f"{ev['altercation_frames']} violent frames in 1.5s; signals: {', '.join(ev['signals'])})."
+                )
+                pending.append(
+                    (
+                        "FIGHTING_DETECTED",
+                        "HIGH",
+                        ti,
+                        max(person_conf.get(ti, 0.0), person_conf.get(tj, 0.0)),
+                        summary,
+                        {
+                            "involved_trackers": [ti, tj],
+                            "peak_wrist_velocity": ev["peak_wrist_velocity"],
+                            "interaction_type": ev["interaction_type"],
+                            "signals": ev["signals"],
+                        },
+                    )
+                )
+
+        # ---- Labels in detection order (Supervision LabelAnnotator contract)
+        labels: List[str] = []
+        for idx in range(len(detections)):
+            cls_id = int(detections.class_id[idx])
+            raw_tid = detections.tracker_id[idx] if detections.tracker_id is not None else None
+            conf = float(detections.confidence[idx]) if detections.confidence is not None else 0.0
+            name = COCO_NAMES.get(cls_id, f"Class {cls_id}").title()
+            if raw_tid is None:
+                labels.append(f"{name} {conf:.0%}")
+                continue
+            tid = int(raw_tid)
+            if cls_id == PERSON_CLASS_ID:
+                labels.append(f"#{tid} Person {conf:.0%} [{' | '.join(tags[tid])}]")
+            elif tid in bag_labels:
+                labels.append(bag_labels[tid])
+            else:
+                labels.append(f"#{tid} {name} {conf:.0%}")
+
+        return {
+            "pending": pending,
+            "labels": labels,
+            "active_tracks": active_track_count,
+            "intruded_zone_ids": intruded_zone_ids,
+            "poses": poses,
+        }
+
+    # ------------------------------------------------------------------ rendering
+    @staticmethod
+    def _draw_tag(img: np.ndarray, text: str, org: Tuple[int, int], color: Tuple[int, int, int], scale: float = 0.5) -> None:
+        x, y = int(org[0]), max(22, int(org[1]))
+        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+        x = max(0, min(x, img.shape[1] - tw - 14))
+        cv2.rectangle(img, (x, y - th - 10), (x + tw + 14, y + 2), color, -1)
+        cv2.putText(img, text, (x + 7, y - 4), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 2, cv2.LINE_AA)
+
+    def _annotate(
+        self,
+        frame: np.ndarray,
+        detections: sv.Detections,
+        analysis: dict,
+        geometry: dict,
+        box_annotator,
+        label_annotator,
+        now_ts: float,
+    ) -> np.ndarray:
+        annotated = frame.copy()
+
+        # 1. Restricted polygons
+        for rz in geometry["restricted"]:
+            alarm = int(rz["zone"].get("id", 0)) in analysis["intruded_zone_ids"]
+            color = COLOR_ALARM if alarm else COLOR_RESTRICTED
+            overlay = annotated.copy()
+            cv2.fillPoly(overlay, [rz["poly"]], color)
+            alpha = 0.18 if alarm else 0.11
+            cv2.addWeighted(overlay, alpha, annotated, 1.0 - alpha, 0, annotated)
+            cv2.polylines(annotated, [rz["poly"]], isClosed=True, color=color, thickness=2, lineType=cv2.LINE_AA)
+            title = str(rz["zone"].get("name", "Restricted Zone A")).upper()
+            self._draw_tag(
+                annotated,
+                f"{title} - INTRUSION!" if alarm else title,
+                (int(rz["poly"][0][0]), int(rz["poly"][0][1]) - 8),
+                color,
+                0.52,
+            )
+
+        # 2. Protected asset zones (emerald)
+        for a in geometry["assets"]:
+            zid = int(a["zone"].get("id", 0))
+            mon = self.asset_monitors.get(zid)
+            alarm = self.asset_alarm_until.get(zid, 0.0) > now_ts
+            color = COLOR_ALARM if alarm else COLOR_ASSET
+            overlay = annotated.copy()
+            cv2.fillPoly(overlay, [a["poly"]], color)
+            cv2.addWeighted(overlay, 0.14, annotated, 0.86, 0, annotated)
+            cv2.polylines(annotated, [a["poly"]], isClosed=True, color=color, thickness=2, lineType=cv2.LINE_AA)
+            if mon is None:
+                state = ""
+            elif mon.state == "ARMED":
+                state = f" [ARMED {len(mon.baseline)} item{'s' if len(mon.baseline) != 1 else ''}]"
+            else:
+                state = f" [{mon.state}]"
+            label = "THEFT ALERT" if alarm else f"PROTECTED ASSET: {a['zone'].get('name', '')}{state}"
+            self._draw_tag(annotated, label, (int(a["poly"][0][0]), int(a["poly"][0][1]) - 8), color, 0.48)
+
+        # 3. Directional tripwires (amber line + cyan arrow toward the ENTRY side)
+        for tw in geometry["tripwires"]:
+            zid = int(tw["zone"].get("id", 0))
+            p1 = (int(tw["p1"][0]), int(tw["p1"][1]))
+            p2 = (int(tw["p2"][0]), int(tw["p2"][1]))
+            flash = self.tripwire_flash.get(zid)
+            crossed_in = flash is not None and flash[1] == "IN" and (now_ts - flash[0]) < 1.5
+            color = COLOR_ALARM if crossed_in else COLOR_TRIPWIRE
+            cv2.line(annotated, p1, p2, color, 3, cv2.LINE_AA)
+            for p in (p1, p2):
+                cv2.circle(annotated, p, 6, color, -1, cv2.LINE_AA)
+            mx, my = (p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2
+            nx, ny = tripwire_normal(tw["p1"], tw["p2"], tw["in_side"])
+            tip = (int(mx + 46 * nx), int(my + 46 * ny))
+            cv2.arrowedLine(annotated, (mx, my), tip, COLOR_TRIPWIRE_ARROW, 3, cv2.LINE_AA, tipLength=0.35)
+            cv2.putText(annotated, "ENTRY (IN)", (tip[0] + 6, tip[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                        COLOR_TRIPWIRE_ARROW, 2, cv2.LINE_AA)
+            self._draw_tag(
+                annotated,
+                f"GATE TRIPWIRE [ENTRY GUARD] {tw['zone'].get('name', '')}".strip(),
+                (min(p1[0], p2[0]), min(p1[1], p2[1]) - 10),
+                color,
+                0.46,
+            )
+
+        # 4. Tracked boxes + labels
+        if len(detections) > 0:
+            annotated = box_annotator.annotate(scene=annotated, detections=detections)
+            labels = analysis["labels"]
+            if len(labels) == len(detections):
+                annotated = label_annotator.annotate(scene=annotated, detections=detections, labels=labels)
+
+        # 5. Wrist keypoints (pose) for situational awareness
+        for pose in analysis["poses"].values():
+            if pose.keypoints is None:
+                continue
+            for idx in (9, 10):
+                if pose.kp_conf is not None and float(pose.kp_conf[idx]) < 0.3:
+                    continue
+                x, y = pose.keypoints[idx]
+                if x > 0 or y > 0:
+                    cv2.circle(annotated, (int(x), int(y)), 5, (255, 0, 255), -1, cv2.LINE_AA)
+
+        # 6. Weapon boxes from the latest crop pass
+        if self._weapon_overlay and (now_ts - self._weapon_overlay_ts) < 0.4:
+            for wbox, label, tid in self._weapon_overlay:
+                x1, y1, x2, y2 = (int(v) for v in wbox)
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), COLOR_WEAPON, 3)
+                self._draw_tag(annotated, f"WEAPON: {label} #{tid}", (x1, y1 - 6), COLOR_WEAPON, 0.45)
+        return annotated
+
+    # ------------------------------------------------------------------ main loop
     def _run_loop(self, stop_event: Optional[threading.Event] = None) -> None:
         if stop_event is None:
             stop_event = self._current_stop_event
@@ -614,6 +1349,7 @@ class VideoMonitorService:
         annotated: Optional[np.ndarray] = None
         try:
             model = self._load_model()
+            self._load_aux_models()
             if stop_event.is_set():
                 return
 
@@ -669,8 +1405,8 @@ class VideoMonitorService:
             label_annotator = sv.LabelAnnotator(text_scale=0.5, text_thickness=1, text_padding=5)
 
             cached_wh: Tuple[int, int] = (0, 0)
-            polygon_px: Optional[np.ndarray] = None
-            polygon_zone: Optional[sv.PolygonZone] = None
+            geometry: Optional[dict] = None
+            geometry_version = -1
 
             ema_fps = 0.0
             prev_loop_ts = time.monotonic()
@@ -705,218 +1441,34 @@ class VideoMonitorService:
                     )
                     h, w = frame.shape[:2]
 
-                if (w, h) != cached_wh or polygon_px is None:
+                with self._zones_lock:
+                    zones_version = self._zones_version
+                    zone_defs = list(self._zone_defs)
+                if (w, h) != cached_wh or geometry is None or zones_version != geometry_version:
                     cached_wh = (w, h)
-                    polygon_px = np.array(
-                        [[int(round(nx * w)), int(round(ny * h))] for nx, ny in self.normalized_zone],
-                        dtype=np.int32,
-                    )
-                    polygon_zone = sv.PolygonZone(polygon=polygon_px)
+                    geometry_version = zones_version
+                    geometry = self._build_geometry(zone_defs, w, h)
 
                 now_ts = time.monotonic()
+                self._frame_index += 1
 
-                # Run YOLO inference on monitored classes (person=0, backpack=24, suitcase=28)
                 results = model.predict(
                     source=frame,
                     conf=0.30,
                     classes=MONITORED_CLASSES,
                     verbose=False,
                 )[0]
-                detections = sv.Detections.from_ultralytics(results)
-                detections = tracker.update_with_detections(detections)
+                raw_detections = sv.Detections.from_ultralytics(results)
+                detections = tracker.update_with_detections(raw_detections)
 
-                # Evaluate PolygonZone membership via Supervision + center/foot check
-                zone_mask = (
-                    polygon_zone.trigger(detections=detections)
-                    if (polygon_zone is not None and len(detections) > 0)
-                    else np.zeros(len(detections), dtype=bool)
-                )
-
-                active_track_count = 0
-                person_centers: List[Tuple[float, float]] = []
-                persons_in_zone_this_frame = set()
-                any_zone_intrusion_active = False
-
-                # Pending anomaly alerts discovered on this frame (triggered right after annotation)
-                pending_alerts: List[Tuple[str, str, int, float, str]] = []
-                labels: List[str] = []
-
-                has_tracks = detections.tracker_id is not None and len(detections) > 0
-
-                if has_tracks:
-                    # First pass: collect all person centers for unattended-bag distance checks
-                    for idx in range(len(detections)):
-                        cls_id = int(detections.class_id[idx])
-                        tid = detections.tracker_id[idx]
-                        if tid is None:
-                            continue
-                        active_track_count += 1
-                        x1, y1, x2, y2 = detections.xyxy[idx]
-                        cx = 0.5 * float(x1 + x2)
-                        cy = 0.5 * float(y1 + y2)
-                        if cls_id == PERSON_CLASS_ID:
-                            person_centers.append((cx, cy))
-
-                    # Second pass: evaluate the 3 anomaly rules and build rich detection labels
-                    for idx in range(len(detections)):
-                        cls_id = int(detections.class_id[idx])
-                        raw_tid = detections.tracker_id[idx]
-                        conf = float(detections.confidence[idx]) if detections.confidence is not None else 0.0
-                        x1, y1, x2, y2 = detections.xyxy[idx]
-                        cx = 0.5 * float(x1 + x2)
-                        cy = 0.5 * float(y1 + y2)
-                        foot_pt = (cx, float(y2))
-
-                        if raw_tid is None:
-                            labels.append(f"Obj {conf:.0%}")
-                            continue
-
-                        tid = int(raw_tid)
-
-                        if cls_id == PERSON_CLASS_ID:
-                            # Track visibility duration for Rule 2 (Loitering)
-                            if tid not in self.person_first_seen:
-                                self.person_first_seen[tid] = now_ts
-                            self.person_last_seen[tid] = now_ts
-                            dwell_total = now_ts - self.person_first_seen[tid]
-
-                            # Check Rule 1 (Restricted Zone Intrusion): polygon trigger OR center/foot inside
-                            inside_zone = bool(zone_mask[idx]) or self._point_in_polygon(
-                                polygon_px, (cx, cy)
-                            ) or self._point_in_polygon(polygon_px, foot_pt)
-
-                            status_tags: List[str] = [f"{dwell_total:.1f}s"]
-
-                            if inside_zone:
-                                persons_in_zone_this_frame.add(tid)
-                                prev_frames = self.zone_consecutive_counts.get(tid, 0)
-                                consec_frames = prev_frames + 1
-                                self.zone_consecutive_counts[tid] = consec_frames
-                                if tid not in self.zone_entry_timestamps:
-                                    self.zone_entry_timestamps[tid] = now_ts
-                                zone_dwell = now_ts - self.zone_entry_timestamps[tid]
-
-                                if consec_frames >= self.zone_consecutive_threshold:
-                                    any_zone_intrusion_active = True
-                                    status_tags.append("INTRUSION")
-                                    summary = (
-                                        f"Person #{tid} entered Restricted Zone A and remained for "
-                                        f"{max(zone_dwell, consec_frames / 15.0):.1f}s "
-                                        f"({consec_frames} consecutive frames)."
-                                    )
-                                    pending_alerts.append(
-                                        ("RESTRICTED_ZONE_INTRUSION", "HIGH", tid, conf, summary)
-                                    )
-                                else:
-                                    status_tags.append(f"ZONE {consec_frames}/{self.zone_consecutive_threshold}f")
-                            else:
-                                self.zone_consecutive_counts[tid] = 0
-                                self.zone_entry_timestamps.pop(tid, None)
-
-                            # Evaluate Rule 2 (Loitering > loiter_threshold_sec)
-                            if dwell_total >= self.loiter_threshold_sec:
-                                status_tags.append("LOITERING")
-                                summary = (
-                                    f"Person #{tid} remained in the monitored scene for "
-                                    f"{dwell_total:.1f}s (threshold: {self.loiter_threshold_sec:.0f}s)."
-                                )
-                                pending_alerts.append(
-                                    ("LOITERING_DETECTED", "MEDIUM", tid, conf, summary)
-                                )
-
-                            labels.append(f"#{tid} Person {conf:.0%} [{' | '.join(status_tags)}]")
-
-                        elif cls_id in BAG_CLASS_NAMES:
-                            bag_name = BAG_CLASS_NAMES[cls_id]
-                            self.bag_last_seen[tid] = now_ts
-
-                            if person_centers:
-                                min_dist = min(
-                                    math.hypot(cx - px, cy - py) for (px, py) in person_centers
-                                )
-                            else:
-                                min_dist = float("inf")
-
-                            if min_dist > self.unattended_distance_px:
-                                if tid not in self.bag_unattended_since:
-                                    self.bag_unattended_since[tid] = now_ts
-                                unattended_sec = now_ts - self.bag_unattended_since[tid]
-
-                                if unattended_sec >= self.unattended_threshold_sec:
-                                    dist_label = (
-                                        "no person in scene"
-                                        if math.isinf(min_dist)
-                                        else f"nearest person {min_dist:.0f}px away"
-                                    )
-                                    summary = (
-                                        f"Unattended {bag_name.lower()} #{tid} detected for "
-                                        f"{unattended_sec:.1f}s ({dist_label}, threshold >180px)."
-                                    )
-                                    pending_alerts.append(
-                                        ("UNATTENDED_OBJECT", "HIGH", tid, conf, summary)
-                                    )
-                                    labels.append(
-                                        f"#{tid} {bag_name} {conf:.0%} [UNATTENDED {unattended_sec:.1f}s]"
-                                    )
-                                else:
-                                    labels.append(
-                                        f"#{tid} {bag_name} {conf:.0%} [Alone {unattended_sec:.1f}s]"
-                                    )
-                            else:
-                                # Owner is within 180px -> reset unattended timer
-                                self.bag_unattended_since.pop(tid, None)
-                                labels.append(f"#{tid} {bag_name} {conf:.0%} [Attended]")
-                        else:
-                            labels.append(f"#{tid} Class {cls_id} {conf:.0%}")
-
-                # Reset consecutive zone counts for any person not inside the polygon on this frame
-                for tracked_pid in list(self.zone_consecutive_counts.keys()):
-                    if tracked_pid not in persons_in_zone_this_frame:
-                        self.zone_consecutive_counts[tracked_pid] = 0
-                        self.zone_entry_timestamps.pop(tracked_pid, None)
-
+                analysis = self._analyze_frame(frame, raw_detections, detections, geometry, now_ts, ema_fps)
                 self._prune_stale_state(now_ts)
-
-                # Render detection overlays onto a copy of the frame
-                annotated = frame.copy()
-
-                # 1. Draw Restricted Zone polygon overlay + border
-                zone_overlay = annotated.copy()
-                zone_color = (38, 38, 220) if any_zone_intrusion_active else (37, 99, 235)
-                cv2.fillPoly(zone_overlay, [polygon_px], zone_color)
-                cv2.addWeighted(zone_overlay, 0.18 if any_zone_intrusion_active else 0.11, annotated, 0.82 if any_zone_intrusion_active else 0.89, 0, annotated)
-                cv2.polylines(annotated, [polygon_px], isClosed=True, color=zone_color, thickness=2, lineType=cv2.LINE_AA)
-
-                zx, zy = int(polygon_px[0][0]), max(24, int(polygon_px[0][1]) - 8)
-                zone_title = (
-                    "RESTRICTED ZONE A - INTRUSION!"
-                    if any_zone_intrusion_active
-                    else "RESTRICTED ZONE A"
+                annotated = self._annotate(
+                    frame, detections, analysis, geometry, box_annotator, label_annotator, now_ts
                 )
-                (tw, th), _ = cv2.getTextSize(zone_title, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)
-                cv2.rectangle(annotated, (zx, zy - th - 10), (zx + tw + 14, zy + 2), zone_color, -1)
-                cv2.putText(
-                    annotated,
-                    zone_title,
-                    (zx + 7, zy - 4),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.52,
-                    (255, 255, 255),
-                    2,
-                    cv2.LINE_AA,
-                )
+                active_track_count = analysis["active_tracks"]
 
-                # 2. Draw tracked bounding boxes and labels with Supervision
-                if len(detections) > 0:
-                    annotated = box_annotator.annotate(scene=annotated, detections=detections)
-                    if len(labels) == len(detections):
-                        annotated = label_annotator.annotate(
-                            scene=annotated,
-                            detections=detections,
-                            labels=labels,
-                        )
-
-                # 3. Compute smoothed FPS & render compact top-left telemetry HUD
+                # Compute smoothed FPS & render compact top-left telemetry HUD
                 loop_now = time.monotonic()
                 dt = max(loop_now - prev_loop_ts, 1e-4)
                 prev_loop_ts = loop_now
@@ -925,7 +1477,8 @@ class VideoMonitorService:
 
                 hud_text = (
                     f"GUARDVISION LIVE | {self._display_source} | "
-                    f"{ema_fps:.1f} FPS | Tracks: {active_track_count}"
+                    f"{ema_fps:.1f} FPS | Tracks: {active_track_count} | "
+                    f"Pose: {'ON' if self._pose_model is not None else 'OFF'}"
                 )
                 (hw, hh), _ = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
                 cv2.rectangle(annotated, (12, 12), (26 + hw, 26 + hh), (15, 23, 42), -1)
@@ -940,11 +1493,11 @@ class VideoMonitorService:
                     cv2.LINE_AA,
                 )
 
-                # 4. Feed pre/post circular clip buffer (15 FPS RGB)
+                # Feed pre/post circular clip buffer (15 FPS RGB) + temporal keyframe capture
                 self.clip_recorder.add_frame(annotated)
 
-                # 5. Fire any triggered alerts (after frame is annotated so thumbnail shows full evidence)
-                for rule_type, severity, tid, conf, summary in pending_alerts:
+                # Fire triggered alerts (after annotation so the thumbnail shows full evidence)
+                for rule_type, severity, tid, conf, summary, meta in analysis["pending"]:
                     self._maybe_trigger_alert(
                         rule_type=rule_type,
                         severity=severity,
@@ -953,9 +1506,9 @@ class VideoMonitorService:
                         summary=summary,
                         now_ts=now_ts,
                         annotated_frame=annotated,
+                        metadata=meta,
                     )
 
-                # 6. Update status & MJPEG output buffer
                 ok, jpg_buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
                 if ok:
                     with self._frame_lock:

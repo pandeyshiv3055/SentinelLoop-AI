@@ -8,6 +8,7 @@ const DEFAULT_RULES = {
   zone_consecutive_frames: 5,
   cooldown_seconds: 20,
   restricted_zone: [],
+  enabled_rules: {},
 };
 
 export function useStream({ onUserAction } = {}) {

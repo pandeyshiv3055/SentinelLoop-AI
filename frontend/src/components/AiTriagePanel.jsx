@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Bot, ClipboardPaste, RefreshCw, ShieldAlert } from 'lucide-react';
+import { Bot, ClipboardPaste, Film, RefreshCw, ShieldAlert } from 'lucide-react';
+import { formatBehavioralIntent } from '../utils/formatters';
 
 const RECOMMENDATION_LABELS = {
   LIKELY_FALSE_ALARM: 'Likely false alarm',
@@ -43,6 +44,8 @@ export default function AiTriagePanel({
 
   const level = String(data.risk_level || 'MEDIUM').toLowerCase();
   const citations = data.sop_citations || [];
+  const intent = formatBehavioralIntent(data.behavioral_intent);
+  const frames = Number(data.vision_frames || 0);
 
   return (
     <div className={`ai-triage ai-triage-${level}`} data-testid="ai-triage-panel">
@@ -59,7 +62,35 @@ export default function AiTriagePanel({
           </span>
         )}
       </div>
+      {(intent || frames > 1) && (
+        <div className="ai-intent-row">
+          {intent && (
+            <span
+              className={`ai-intent-pill tone-${intent.tone}`}
+              data-testid="behavioral-intent-pill"
+              title="Behavioral intent inferred by the vision model"
+            >
+              {intent.label}
+            </span>
+          )}
+          {frames > 1 && (
+            <span className="ai-frames-chip" title="Face-blurred chronological keyframes sent to the vision model">
+              <Film size={12} /> {frames}-frame sequence
+            </span>
+          )}
+          {data.corroborates_rule === false && (
+            <span className="ai-frames-chip warn" title="Vision did not corroborate the detector rule">
+              not corroborated
+            </span>
+          )}
+        </div>
+      )}
       {data.scene_description && <p className="ai-scene">{data.scene_description}</p>}
+      {data.temporal_progression && (
+        <p className="ai-temporal" data-testid="temporal-progression">
+          <strong>Frames 1 → {frames > 1 ? frames : 5}:</strong> {data.temporal_progression}
+        </p>
+      )}
       {data.rationale && <p className="ai-rationale">{data.rationale}</p>}
       {citations.length > 0 && (
         <ul className="ai-citations">

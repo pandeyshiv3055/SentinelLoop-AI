@@ -45,8 +45,21 @@ def db_session():
 
 @pytest.fixture(autouse=True)
 def _clean_tables(app_module):
+    from backend.clip_recorder import keyframe_store
     from backend.database import SessionLocal
-    from backend.models import AiAuditLog, AiTriage, Alert, GatewayCall, RuleChangeRequest, RuleConfig, WorkflowRun
+    from backend.models import (
+        ALL_RULE_TYPES,
+        DEFAULT_ENABLED_RULES_JSON,
+        AiAuditLog,
+        AiTriage,
+        Alert,
+        CameraZone,
+        GatewayCall,
+        RuleChangeRequest,
+        RuleConfig,
+        WorkflowRun,
+    )
+    from backend.zones import ensure_default_zone
 
     db = SessionLocal()
     try:
@@ -56,14 +69,20 @@ def _clean_tables(app_module):
         db.query(WorkflowRun).delete()
         db.query(GatewayCall).delete()
         db.query(RuleChangeRequest).delete()
+        db.query(CameraZone).delete()
         cfg = db.query(RuleConfig).first()
         if cfg is not None:
             cfg.loiter_seconds = 10.0
             cfg.unattended_seconds = 8.0
             cfg.zone_consecutive_frames = 5
+            cfg.enabled_rules_json = DEFAULT_ENABLED_RULES_JSON
         db.commit()
     finally:
         db.close()
+    ensure_default_zone()
+    app_module.monitor_service.set_enabled_rules({r: True for r in ALL_RULE_TYPES})
+    app_module.monitor_service.reload_zones()
+    keyframe_store.clear()
     yield
 
 

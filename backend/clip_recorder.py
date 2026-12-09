@@ -1,15 +1,119 @@
+import asyncio
 import collections
 import logging
 import os
 import threading
 import time
-from typing import Callable, Deque, List, Optional
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 import cv2
 import imageio
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# Chronological keyframe offsets (seconds relative to the trigger) sent to the VLM as a numbered grid.
+KEYFRAME_OFFSETS: Tuple[float, ...] = (-3.0, -1.5, 0.0, 1.5, 3.0)
+KEYFRAME_LABELS: Tuple[str, ...] = ("[1] t-3.0s", "[2] t-1.5s", "[3] t0 TRIGGER", "[4] t+1.5s", "[5] t+3.0s")
+KEYFRAME_TTL_SEC = 600.0
+MAX_KEYFRAME_SETS = 48
+KEYFRAME_SAMPLE_INTERVAL = 0.25
+KEYFRAME_MAX_WIDTH = 960
+
+
+def _keyframe_copy(bgr: np.ndarray) -> np.ndarray:
+    h, w = bgr.shape[:2]
+    if w <= KEYFRAME_MAX_WIDTH:
+        return bgr.copy()
+    scale = KEYFRAME_MAX_WIDTH / float(w)
+    return cv2.resize(bgr, (KEYFRAME_MAX_WIDTH, max(2, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+
+
+class KeyframeSet:
+    """Five timestamped BGR keyframes around one alert trigger. Filled by the CV thread, read by AI workers."""
+
+    def __init__(self, alert_id: int, t0: float, trigger_bgr: np.ndarray, pre: List[Tuple[float, np.ndarray]]):
+        self.alert_id = alert_id
+        self.t0 = t0
+        self.created = time.monotonic()
+        self.frames: Dict[float, np.ndarray] = {0.0: trigger_bgr}
+        for offset in (o for o in KEYFRAME_OFFSETS if o < 0):
+            target = t0 + offset
+            if pre:
+                ts, img = min(pre, key=lambda item: abs(item[0] - target))
+                if abs(ts - target) <= 0.75:  # never substitute a frame far from the requested instant
+                    self.frames[offset] = img
+        self.complete = threading.Event()
+        self._check_complete()
+
+    def _check_complete(self) -> None:
+        if all(o in self.frames for o in KEYFRAME_OFFSETS if o > 0):
+            self.complete.set()
+
+    def offer(self, ts: float, bgr: np.ndarray) -> None:
+        for offset in (o for o in KEYFRAME_OFFSETS if o > 0):
+            if offset not in self.frames and ts >= self.t0 + offset:
+                self.frames[offset] = bgr
+        self._check_complete()
+
+    def ordered(self) -> List[Tuple[str, np.ndarray]]:
+        return [(label, self.frames[o]) for o, label in zip(KEYFRAME_OFFSETS, KEYFRAME_LABELS) if o in self.frames]
+
+
+class KeyframeStore:
+    """Process-wide registry so the LangGraph worker can fetch keyframes without touching the CV thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sets: Dict[int, KeyframeSet] = {}
+
+    def register(self, kf: KeyframeSet) -> None:
+        with self._lock:
+            self._sets[kf.alert_id] = kf
+            self._evict_locked()
+
+    def _evict_locked(self) -> None:
+        now = time.monotonic()
+        for aid in [a for a, s in self._sets.items() if now - s.created > KEYFRAME_TTL_SEC]:
+            self._sets.pop(aid, None)
+        while len(self._sets) > MAX_KEYFRAME_SETS:
+            oldest = min(self._sets.values(), key=lambda s: s.created)
+            self._sets.pop(oldest.alert_id, None)
+
+    def pending(self) -> List[KeyframeSet]:
+        with self._lock:
+            return [s for s in self._sets.values() if not s.complete.is_set()]
+
+    def get(self, alert_id: int) -> Optional[KeyframeSet]:
+        with self._lock:
+            return self._sets.get(int(alert_id))
+
+    def flush(self) -> None:
+        """Stream stopped: release waiters with whatever frames exist."""
+        with self._lock:
+            for s in self._sets.values():
+                s.complete.set()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._sets.clear()
+
+
+keyframe_store = KeyframeStore()
+
+
+async def wait_for_keyframes(alert_id: int, timeout: float = 3.6) -> List[Tuple[str, np.ndarray]]:
+    """Await (without blocking the event loop or the CV thread) the post-trigger keyframes of an alert.
+
+    Returns [(label, bgr), ...] in chronological order, or [] when the alert has no live keyframes
+    (e.g. created in tests, before a restart, or by a re-run long after the event).
+    """
+    kf = keyframe_store.get(alert_id)
+    if kf is None:
+        return []
+    if not kf.complete.is_set():
+        await asyncio.to_thread(kf.complete.wait, max(0.0, float(timeout)))
+    return kf.ordered()
 
 
 class PendingClipJob:
@@ -40,6 +144,11 @@ class ClipRecorder:
         os.makedirs(self.clips_dir, exist_ok=True)
 
         self.pre_buffer: Deque[np.ndarray] = collections.deque(maxlen=self.buffer_frames)
+        # Timestamped BGR copies for temporal VLM keyframes (4 FPS, <=960px, 5 s window)
+        self.keyframe_buffer: Deque[Tuple[float, np.ndarray]] = collections.deque(
+            maxlen=int(buffer_seconds / KEYFRAME_SAMPLE_INTERVAL) + 2
+        )
+        self._last_keyframe_ts: float = 0.0
         self._active_jobs: List[PendingClipJob] = []
         self._lock = threading.Lock()
         self._last_sample_ts: float = 0.0
@@ -50,6 +159,8 @@ class ClipRecorder:
         self.flush_active_jobs()
         with self._lock:
             self.pre_buffer.clear()
+            self.keyframe_buffer.clear()
+            self._last_keyframe_ts = 0.0
             self._last_sample_ts = 0.0
 
     def flush_active_jobs(self) -> None:
@@ -58,6 +169,11 @@ class ClipRecorder:
             jobs = list(self._active_jobs)
         for job in jobs:
             job.ready_event.set()
+        keyframe_store.flush()
+
+    async def wait_for_keyframes(self, alert_id: int, timeout: float = 3.6) -> List[Tuple[str, np.ndarray]]:
+        """Await chronological keyframes for `alert_id` up to `timeout` seconds without blocking CV."""
+        return await wait_for_keyframes(alert_id, timeout=timeout)
 
     def add_frame(self, annotated_bgr: np.ndarray) -> None:
         """
@@ -71,9 +187,15 @@ class ClipRecorder:
             self._last_sample_ts = now
 
         rgb_frame = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
+        bgr_copy: Optional[np.ndarray] = None
+        if (now - self._last_keyframe_ts) >= KEYFRAME_SAMPLE_INTERVAL:
+            self._last_keyframe_ts = now
+            bgr_copy = _keyframe_copy(annotated_bgr)
 
         with self._lock:
             self.pre_buffer.append(rgb_frame)
+            if bgr_copy is not None:
+                self.keyframe_buffer.append((now, bgr_copy))
             completed_jobs: List[PendingClipJob] = []
             for job in self._active_jobs:
                 job.post_frames.append(rgb_frame)
@@ -83,6 +205,10 @@ class ClipRecorder:
             for job in completed_jobs:
                 self._active_jobs.remove(job)
                 job.ready_event.set()
+
+        if bgr_copy is not None:
+            for kf in keyframe_store.pending():
+                kf.offer(now, bgr_copy)
 
     def save_thumbnail(self, alert_id: int, annotated_bgr: np.ndarray) -> str:
         """Immediately writes storage/clips/alert_<id>.jpg and returns its public URL path."""
@@ -105,6 +231,7 @@ class ClipRecorder:
         trigger_rgb = cv2.cvtColor(trigger_bgr, cv2.COLOR_BGR2RGB)
         with self._lock:
             pre_frames = list(self.pre_buffer)
+            pre_keyframes = list(self.keyframe_buffer)
             if not pre_frames:
                 pre_frames = [trigger_rgb]
             job = PendingClipJob(
@@ -113,6 +240,10 @@ class ClipRecorder:
                 target_post_frames=self.buffer_frames,
             )
             self._active_jobs.append(job)
+        try:
+            keyframe_store.register(KeyframeSet(alert_id, time.monotonic(), _keyframe_copy(trigger_bgr), pre_keyframes))
+        except Exception as exc:  # keyframes are best effort; the single thumbnail remains the fallback
+            logger.warning("Keyframe capture failed for alert #%s: %s", alert_id, exc)
 
         worker = threading.Thread(
             target=self._encode_worker,

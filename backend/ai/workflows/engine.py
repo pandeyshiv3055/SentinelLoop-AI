@@ -37,6 +37,7 @@ class Step(BaseModel):
 class Workflow(BaseModel):
     on: str
     severity_in: Optional[List[str]] = None
+    rule_type_in: Optional[List[str]] = None  # route specific CV rules (e.g. weapons) to dedicated steps
     steps: List[Step]
 
 
@@ -163,12 +164,22 @@ def execute(
     """Run the matching workflow. Returns the run record dict, or None if nothing matched."""
     settings = get_settings()
     pb = load_playbook(playbook_name or get_active_name())
-    wf = next((w for w in pb.workflows if w.on == trigger), None)
-    if wf is None:
-        return None
     alert_id = int(alert["id"])
+    candidates = [w for w in pb.workflows if w.on == trigger]
+    if not candidates:
+        return None
     alert = _load_alert(alert_id, alert)
-    if wf.severity_in and alert.get("severity") not in wf.severity_in:
+    # First workflow (in file order) whose filters match wins, so specific routes go before generic ones.
+    wf = next(
+        (
+            w
+            for w in candidates
+            if (not w.rule_type_in or alert.get("rule_type") in w.rule_type_in)
+            and (not w.severity_in or alert.get("severity") in w.severity_in)
+        ),
+        None,
+    )
+    if wf is None:
         return None
     dry = settings.WORKFLOW_DRY_RUN if dry_run is None else dry_run
 

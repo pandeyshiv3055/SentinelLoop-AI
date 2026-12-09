@@ -5,9 +5,10 @@ available / detector crashed), no image is sent to any model; triage continues t
 """
 import base64
 import logging
+import math
 import os
 import threading
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -145,6 +146,151 @@ def prepare_image_b64(thumbnail_url: str, blur: bool = True) -> Optional[str]:
             logger.error("Face blur unavailable - NOT sending image to any model (fail closed): %s", exc)
             return None
     ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    if not ok:
+        return None
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def format_evidence(alert: dict) -> str:
+    """Compact, prompt-safe rendering of the detector metadata attached to an alert."""
+    import json
+
+    meta = alert.get("metadata")
+    if meta is None and alert.get("meta_json"):
+        try:
+            meta = json.loads(alert["meta_json"])
+        except Exception:
+            meta = None
+    if not meta:
+        return "none"
+    try:
+        return json.dumps(meta, default=str)[:400]
+    except Exception:
+        return "none"
+
+
+def build_vision_messages(alert: dict, image_b64: str, temporal: bool) -> List[dict]:
+    """System + user messages for the VLM. Images use the OpenAI-compatible `image_url` data-URI content
+    part, which LiteLLM translates natively for gemini/*, openai/* and ollama/* vision models."""
+    from backend.ai import prompts
+    from backend.ai.governance.policy import sanitize_for_prompt
+
+    rule = alert.get("rule_type", "")
+    summary = sanitize_for_prompt(alert.get("summary", ""))
+    if temporal:
+        text = prompts.VISION_TEMPORAL_PROMPT.format(
+            rule_type=rule, summary=summary, evidence=sanitize_for_prompt(format_evidence(alert), 400)
+        )
+    else:
+        text = prompts.VISION_PROMPT.format(rule_type=rule, summary=summary)
+    return [
+        {"role": "system", "content": prompts.SYSTEM_GUARD},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
+            ],
+        },
+    ]
+
+
+# ------------------------------------------------------------------ temporal multi-frame grid
+GRID_TILE_WIDTH = 512
+GRID_COLUMNS = 3
+GRID_JPEG_QUALITY = 82
+DEFAULT_TEMPORAL_LABELS = ("[1] t-3.0s", "[2] t-1.5s", "[3] t0 TRIGGER", "[4] t+1.5s", "[5] t+3.0s")
+
+
+def _stamp_label(tile: np.ndarray, label: str, highlight: bool) -> None:
+    scale, thick = 0.62, 2
+    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+    bg = (38, 38, 220) if highlight else (42, 23, 15)
+    cv2.rectangle(tile, (0, 0), (tw + 18, th + 16), bg, -1)
+    cv2.putText(tile, label, (9, th + 8), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), thick, cv2.LINE_AA)
+
+
+def build_temporal_grid(
+    frames: Sequence[Union[np.ndarray, Tuple[str, np.ndarray]]],
+    blur: bool = True,
+    detector: Optional[Callable] = None,
+    tile_width: int = GRID_TILE_WIDTH,
+    columns: int = GRID_COLUMNS,
+) -> Optional[np.ndarray]:
+    """Blur faces on EACH frame first (fail closed), then resize/label/tile into one composite image.
+
+    `frames` are BGR arrays or (label, BGR) tuples in chronological order. Returns None when nothing may
+    be sent (any frame's face detection failed while blurring is required, or no usable frames).
+    """
+    items: List[Tuple[str, np.ndarray]] = []
+    for i, entry in enumerate(frames):
+        if isinstance(entry, tuple):
+            label, img = entry
+        else:
+            label = DEFAULT_TEMPORAL_LABELS[i] if i < len(DEFAULT_TEMPORAL_LABELS) else f"[{i + 1}]"
+            img = entry
+        if img is None or getattr(img, "size", 0) == 0:
+            continue
+        items.append((str(label), img))
+    if not items:
+        return None
+
+    tiles: List[np.ndarray] = []
+    for label, img in items:
+        work = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        work = downscale(work, max_side=1280)
+        if blur:
+            try:
+                work = blur_faces(work, detector=detector)  # PRIVACY: per-frame, before stitching
+            except FaceBlurUnavailable as exc:
+                logger.error(
+                    "Face blur failed on temporal frame %s - NOT sending any image (fail closed): %s", label, exc
+                )
+                return None
+        h, w = work.shape[:2]
+        tile_h = max(2, int(round(h * tile_width / float(w))))
+        tile = cv2.resize(work, (tile_width, tile_h), interpolation=cv2.INTER_AREA)
+        _stamp_label(tile, label, highlight="TRIGGER" in label.upper())
+        tiles.append(tile)
+
+    if len(tiles) == 1:
+        return tiles[0]
+    cols = max(1, min(columns, len(tiles)))
+    rows = int(math.ceil(len(tiles) / float(cols)))
+    cell_h = max(t.shape[0] for t in tiles)
+    gap = 6
+    canvas = np.full(
+        (rows * cell_h + (rows - 1) * gap, cols * tile_width + (cols - 1) * gap, 3), (42, 23, 15), dtype=np.uint8
+    )
+    for idx, tile in enumerate(tiles):
+        r, c = divmod(idx, cols)
+        y, x = r * (cell_h + gap), c * (tile_width + gap)
+        canvas[y : y + tile.shape[0], x : x + tile_width] = tile
+    if len(tiles) < rows * cols:  # legend in the spare cell
+        r, c = divmod(len(tiles), cols)
+        y, x = r * (cell_h + gap), c * (tile_width + gap)
+        for j, line in enumerate(("GuardVision temporal sequence", "Read frames 1 -> 5 in order", "Faces blurred")):
+            cv2.putText(canvas, line, (x + 16, y + 40 + 30 * j), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (226, 232, 240), 1,
+                        cv2.LINE_AA)
+    return canvas
+
+
+def prepare_temporal_grid(
+    frames: Sequence[Union[np.ndarray, Tuple[str, np.ndarray]]],
+    blur: Optional[bool] = None,
+    detector: Optional[Callable] = None,
+) -> Optional[str]:
+    """Base64 JPEG (quality 82) of the face-blurred numbered 1..5 timeline grid, or None (fail closed)."""
+    if blur is None:
+        blur = get_settings().FACE_BLUR_ENABLED
+    try:
+        grid = build_temporal_grid(frames, blur=blur, detector=detector)
+    except Exception as exc:  # any unexpected failure must not leak an unblurred image
+        logger.error("Temporal grid build failed - NOT sending image: %s", exc)
+        return None
+    if grid is None:
+        return None
+    ok, buf = cv2.imencode(".jpg", grid, [int(cv2.IMWRITE_JPEG_QUALITY), GRID_JPEG_QUALITY])
     if not ok:
         return None
     return base64.b64encode(buf.tobytes()).decode("ascii")

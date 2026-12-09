@@ -18,6 +18,8 @@ RULE_TUNING = {
     "UNATTENDED_OBJECT": ("unattended_seconds", 600.0, False),
     "RESTRICTED_ZONE_INTRUSION": ("zone_consecutive_frames", 60, True),
 }
+# Behavioural rules (gate / weapon / theft / fight) are tuned through zone geometry and schedules, not a
+# single numeric threshold, so drift only reports their false-positive rates without auto-proposals.
 
 
 def _percentile(values: List[float], pct: float) -> float:
@@ -58,6 +60,12 @@ def telemetry() -> dict:
             "latency_p50_ms": _percentile(latencies, 50),
             "latency_p95_ms": _percentile(latencies, 95),
             "degraded_rate": round(degraded / triage_total, 3) if triage_total else 0.0,
+            "recent_errors": [
+                {"task": c.task, "model": c.model, "error_detail": (c.error_detail or "")[:500],
+                 "created_at": c.created_at.isoformat() if c.created_at else None}
+                for c in sorted(calls, key=lambda c: c.id, reverse=True)
+                if c.error_detail
+            ][:5],
             **_runner_stats(),
         }
     finally:

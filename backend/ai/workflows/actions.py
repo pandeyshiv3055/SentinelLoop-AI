@@ -67,13 +67,19 @@ def llm_summary(ctx: dict, params: dict) -> dict:
 
 
 def slack_webhook(ctx: dict, params: dict) -> dict:
-    payload = {"channel": params.get("channel", "#security"), "text": ctx.get("summary") or _summary_text(ctx)}
+    priority = str(params.get("priority", "normal")).lower()
+    text = ctx.get("summary") or _summary_text(ctx)
+    if priority == "high":
+        a = ctx["alert"]
+        text = f":rotating_light: HIGH PRIORITY {a.get('rule_type')} (alert #{a.get('id')}) - {text}"
+    payload = {"channel": params.get("channel", "#security"), "text": text, "priority": priority}
     _write_json(ctx, ctx["step_id"], payload)
     if ctx["dry_run"]:
         return {"dry_run": True, "payload": payload}
-    url = get_settings().SLACK_WEBHOOK_URL
+    s = get_settings()
+    url = (s.ESCALATION_WEBHOOK_URL or s.SLACK_WEBHOOK_URL) if priority == "high" else s.SLACK_WEBHOOK_URL
     if not url:
-        raise ActionError("SLACK_WEBHOOK_URL not configured")
+        raise ActionError("SLACK_WEBHOOK_URL / ESCALATION_WEBHOOK_URL not configured")
     resp = httpx.post(url, json=payload, timeout=float(params.get("timeout_sec", 10)))
     resp.raise_for_status()
     return {"sent": True, "status_code": resp.status_code}
@@ -230,6 +236,7 @@ ACTIONS: Dict[str, Callable[[dict, dict], dict]] = {
     "create_ticket": create_ticket,
     "email_draft": email_draft,
     "evidence_pack": evidence_pack,
+    "export_evidence_zip": evidence_pack,  # alias used by high-priority playbook routes
     "archive_clip": archive_clip,
     "ehs_log": ehs_log,
     "false_alarm_log": false_alarm_log,

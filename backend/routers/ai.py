@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from backend.ai.schemas import TriageResult
 from backend.config import get_settings
 from backend.database import get_db
-from backend.models import AiTriage, Alert
+from backend.models import AiTriage, Alert, GatewayCall
 from backend.schemas import AlertResponse
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
@@ -55,6 +55,45 @@ def gateway_health():
     return status
 
 
+@router.get("/ops")
+def ai_ops(limit: int = 25, db: Session = Depends(get_db)):
+    """Gateway debugging view: model routing, provider availability and the exact recent provider errors."""
+    from backend.ai.gateway import get_gateway
+    from backend.ai.ops.telemetry import telemetry
+
+    limit = max(1, min(int(limit), 200))
+    rows = db.query(GatewayCall).order_by(GatewayCall.id.desc()).limit(limit).all()
+    s = get_settings()
+    return {
+        "routing": {
+            "vision_models": s.vision_models,
+            "text_models": s.text_models,
+            "vision_timeout_sec": s.LLM_VISION_TIMEOUT_SEC,
+            "text_timeout_sec": s.LLM_TIMEOUT_SEC,
+            "gateway_fake": s.GATEWAY_FAKE,
+            "remote_vlm_allowed": s.REMOTE_VLM_ALLOWED,
+            "gemini_key_configured": bool(s.GEMINI_API_KEY),
+            "openai_key_configured": bool(s.OPENAI_API_KEY),
+        },
+        "providers": get_gateway().providers_status(),
+        "telemetry": telemetry(),
+        "recent_calls": [
+            {
+                "id": r.id,
+                "alert_id": r.alert_id,
+                "task": r.task,
+                "model": r.model,
+                "success": bool(r.success),
+                "fallback_used": bool(r.fallback_used),
+                "latency_ms": round(r.latency_ms or 0.0, 1),
+                "error_detail": r.error_detail,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ],
+    }
+
+
 @router.post("/rag/reindex")
 def rag_reindex():
     _require_ai()
@@ -80,11 +119,9 @@ class SmokeRequest(BaseModel):
 @router.post("/gateway-smoke")
 async def gateway_smoke(req: SmokeRequest, db: Session = Depends(get_db)):
     _require_ai()
-    from backend.ai import prompts
     from backend.ai.gateway import get_gateway
-    from backend.ai.governance.policy import sanitize_for_prompt
     from backend.ai.schemas import VisionFinding
-    from backend.ai.vision import prepare_image_b64
+    from backend.ai.vision import build_vision_messages, prepare_image_b64
 
     import asyncio
 
@@ -94,16 +131,7 @@ async def gateway_smoke(req: SmokeRequest, db: Session = Depends(get_db)):
     b64 = await asyncio.to_thread(prepare_image_b64, alert.thumbnail_url, get_settings().FACE_BLUR_ENABLED)
     if not b64:
         raise HTTPException(status_code=404, detail="Alert thumbnail not found on disk.")
-    text = prompts.VISION_PROMPT.format(rule_type=alert.rule_type, summary=sanitize_for_prompt(alert.summary))
-    messages = [
-        {"role": "system", "content": prompts.SYSTEM_GUARD},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": text},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-            ],
-        },
-    ]
+    payload = {"rule_type": alert.rule_type, "summary": alert.summary, "meta_json": alert.meta_json}
+    messages = build_vision_messages(payload, b64, temporal=False)
     res = await get_gateway().complete("vision", messages, VisionFinding, alert_id=alert.id)
     return res.model_dump()
