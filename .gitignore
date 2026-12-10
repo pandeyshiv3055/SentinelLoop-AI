@@ -37,3 +37,11 @@ storage/*.db
 frontend/test-results/
 frontend/playwright-report/
 scratch_*
+
+
+# Terraform (local state, provider cache, and secrets)
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/.terraform.lock.hcl
+terraform/terraform.tfvars

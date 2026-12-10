@@ -1,0 +1,26 @@
+# Copy this file to terraform.tfvars (git-ignored) and customize as needed.
+
+project_name  = "sentinelloop"
+backend_port  = 8000
+frontend_port = 5173
+
+# Windows Docker Desktop (default):
+docker_host = "npipe:////.//pipe//docker_engine"
+# Linux / macOS:
+# docker_host = "unix:///var/run/docker.sock"
+
+# Optional simulated cloud backing services (all off by default for lightweight local runs)
+enable_postgres = false
+enable_minio    = false
+enable_phoenix  = false
+
+# AI & Triage configuration
+ai_enabled   = true
+gateway_fake = true
+embedder     = "hash" # Use "local" for Sentence-Transformers MiniLM embeddings
+
+# Optional LLM Provider Keys (set gateway_fake = false when using live providers)
+# gemini_api_key     = ""
+# openai_api_key     = ""
+# groq_api_key       = ""
+# openrouter_api_key = ""
