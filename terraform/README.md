@@ -46,6 +46,7 @@ terraform plan
 terraform apply -auto-approve
 ```
 
+
 After `apply` completes, Terraform prints all live URLs (`frontend_url`, `backend_api_url`, `backend_docs_url`, etc.).
 
 ---
