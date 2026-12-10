@@ -37,3 +37,8 @@ output "storage_mode" {
   description = "Active evidence storage backend wired into backend/ai/storage/."
   value       = var.enable_minio ? "s3-minio (http://minio:9000/${var.minio_bucket})" : "local (/app/storage)"
 }
+
+output "rtsp_bridge_url" {
+  description = "RTSP URL to paste into the Dockerized UI when running scripts/start_webcam_rtsp.ps1 (null when disabled)."
+  value       = var.enable_rtsp_bridge ? "rtsp://host.docker.internal:${var.rtsp_port}/live" : null
+}

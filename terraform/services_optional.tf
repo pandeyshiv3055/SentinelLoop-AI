@@ -182,3 +182,34 @@ resource "docker_container" "phoenix" {
     value = "phoenix"
   }
 }
+
+# ------------------------------------------------------------------------------
+# Optional Service 4: MediaMTX RTSP Bridge (Host Webcam -> Docker)
+# ------------------------------------------------------------------------------
+
+resource "docker_container" "mediamtx" {
+  count   = var.enable_rtsp_bridge ? 1 : 0
+  name    = "${var.project_name}-mediamtx"
+  image   = docker_image.mediamtx[0].image_id
+  restart = "unless-stopped"
+
+  ports {
+    internal = 8554
+    external = var.rtsp_port
+  }
+
+  networks_advanced {
+    name    = docker_network.vpc.name
+    aliases = ["mediamtx"]
+  }
+
+  labels {
+    label = "project"
+    value = var.project_name
+  }
+
+  labels {
+    label = "service"
+    value = "mediamtx"
+  }
+}

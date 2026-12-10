@@ -20,7 +20,7 @@ This `terraform/` stack provisions a modular, local cloud-like environment for *
 
 ## Prerequisites (Windows)
 
-1. **Docker Desktop** running (uses the default Windows named pipe `npipe:////.//pipe//docker_engine`).
+1. **Docker Desktop** running (uses the Windows Docker Desktop named pipe `npipe:////./pipe/dockerDesktopLinuxEngine`).
 2. **Terraform `>= 1.6`**:
    ```powershell
    winget install HashiCorp.Terraform

@@ -4,7 +4,8 @@ from typing import Dict, List, Optional
 
 from sqlalchemy import func
 
-from backend.database import SessionLocal
+from backend.config import get_settings
+from backend.database import SessionLocal, _IS_SQLITE
 from backend.models import AiAuditLog, AiTriage, Alert, GatewayCall, RuleChangeRequest, RuleConfig
 
 DRIFT_WINDOW = 20
@@ -67,6 +68,15 @@ def telemetry() -> dict:
                 if c.error_detail
             ][:5],
             **_runner_stats(),
+            "runtime": {
+                "storage_backend": get_settings().STORAGE_BACKEND,
+                "database_engine": "sqlite-wal" if _IS_SQLITE else "postgresql",
+                "vision_chain": get_settings().vision_models,
+                "text_chain": get_settings().text_models,
+                "otel_enabled": bool(get_settings().OTEL_ENABLED),
+                "face_blur_enabled": bool(get_settings().FACE_BLUR_ENABLED),
+                "stream_mode": "decoupled-async-cv",
+            },
         }
     finally:
         db.close()

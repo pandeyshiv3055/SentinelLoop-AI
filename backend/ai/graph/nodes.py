@@ -56,6 +56,23 @@ def _load_alert_metadata(alert_id) -> Optional[dict]:
         db.close()
 
 
+def _save_ai_input_preview(alert_id: Any, b64: Optional[str]) -> Optional[str]:
+    if not alert_id or not b64:
+        return None
+    try:
+        import base64
+        import os
+
+        rel = f"clips/alert_{int(alert_id)}_ai_input.jpg"
+        out_path = os.path.join("storage", rel)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        with open(out_path, "wb") as fh:
+            fh.write(base64.b64decode(b64))
+        return f"/storage/{rel}"
+    except Exception:
+        return None
+
+
 async def load_image(state: TriageState) -> dict:
     """Temporal 5-keyframe grid when live keyframes exist, otherwise the single alert snapshot.
 
@@ -76,9 +93,13 @@ async def load_image(state: TriageState) -> dict:
         if len(frames) >= 2:
             b64 = await asyncio.to_thread(prepare_temporal_grid, frames, settings.FACE_BLUR_ENABLED)
             # Fail closed: a blur failure on ANY frame yields None and we do NOT fall back to an image.
+            if b64:
+                await asyncio.to_thread(_save_ai_input_preview, alert.get("id"), b64)
             return {**update, "image_b64": b64, "temporal": b64 is not None, "vision_frames": len(frames) if b64 else 0}
         url = alert.get("thumbnail_url", "")
         b64 = await asyncio.to_thread(prepare_image_b64, url, settings.FACE_BLUR_ENABLED)
+        if b64:
+            await asyncio.to_thread(_save_ai_input_preview, alert.get("id"), b64)
         return {**update, "image_b64": b64, "temporal": False, "vision_frames": 1 if b64 else 0}
     except Exception as exc:
         logger.warning("load_image failed: %s", exc)
@@ -176,6 +197,21 @@ async def governance_gate(state: TriageState) -> dict:
     result = TriageResult(**state["result"])
     vision = VisionFinding(**state["vision"]) if state.get("vision") else None
     result, overrides = enforce(result, state["alert"], vision)
+    alert = state.get("alert") or {}
+    _, input_redactions = redact(
+        f"{alert.get('camera_source', '')} {alert.get('summary', '')} {alert.get('metadata_json', '')}"
+    )
+    settings = get_settings()
+    if isinstance(result.governance, dict):
+        import os
+
+        pre = result.governance.setdefault("pre_prompt", {})
+        pre["input_pii_redacted"] = input_redactions
+        pre["face_blur_enabled"] = bool(settings.FACE_BLUR_ENABLED)
+        pre["vision_frames_blurred"] = int(result.vision_frames or 0) if settings.FACE_BLUR_ENABLED else 0
+        aid = alert.get("id")
+        if aid is not None and os.path.isfile(os.path.join("storage", "clips", f"alert_{int(aid)}_ai_input.jpg")):
+            pre["ai_input_preview_url"] = f"/storage/clips/alert_{int(aid)}_ai_input.jpg"
     return {"result": result.model_dump(), "overrides": overrides}
 
 

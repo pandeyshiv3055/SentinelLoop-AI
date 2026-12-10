@@ -152,7 +152,7 @@ describe('SentinelLoop AI App Shell', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /playbooks & rules/i }));
     expect(
-      await screen.findByRole('heading', { name: /response playbooks/i })
+      await screen.findByRole('heading', { name: /post-incident automated workflows/i })
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /ai operations/i }));
@@ -188,7 +188,7 @@ describe('SentinelLoop AI App Shell', () => {
 
   it('opens the interactive restricted zone editor with presets, toggles settings, and renders timeline', async () => {
     render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: /edit zone/i }));
+    fireEvent.click(screen.getByRole('button', { name: /edit.*zone/i }));
     expect(screen.getByLabelText(/restricted zone polygon canvas/i)).toBeInTheDocument();
 
     // Quick preset works and Apply Zone closes editor

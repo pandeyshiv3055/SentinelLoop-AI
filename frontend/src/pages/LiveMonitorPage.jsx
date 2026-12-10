@@ -496,26 +496,6 @@ export default function LiveMonitorPage({
               )}
             </div>
           </div>
-
-          <ZoneEditorToolbar
-            mode={drawMode}
-            onModeChange={changeDrawMode}
-            draft={zoneDraft}
-            zoneName={zoneName}
-            onZoneNameChange={setZoneName}
-            schedule={zoneSchedule}
-            onScheduleChange={setZoneSchedule}
-            inSide={tripwireSide}
-            onFlipDirection={() => setTripwireSide((s) => (s === 'left' ? 'right' : 'left'))}
-            onSave={handleSaveZone}
-            onClear={() => setZoneDraft(EMPTY_DRAFT)}
-            zones={savedZones}
-            onDeleteZone={handleDeleteZone}
-            busy={zoneBusy}
-            sourceKey={sourceKey}
-            inherited={zonesInherited}
-            error={zoneError}
-          />
         </section>
 
         {/* COLLAPSIBLE REVIEW QUEUE DOCKED BELOW CAMERA */}
@@ -802,45 +782,12 @@ export default function LiveMonitorPage({
 
             <div className="section-divider" />
 
-            {/* 2. Detection Threshold */}
-            <div className="settings-section">
-              <div className="settings-row-between">
-                <label className="settings-section-title" htmlFor="loiter-slider">
-                  Loitering threshold
-                </label>
-                <div className="threshold-value-wrap">
-                  <input
-                    type="number"
-                    min="1"
-                    max="600"
-                    className="threshold-num tabular-nums"
-                    value={loiterSeconds}
-                    onChange={(e) =>
-                      setLoiterSeconds(Math.max(1, Number(e.target.value) || 10))
-                    }
-                    aria-label="Loitering threshold in seconds"
-                  />
-                  <span className="unit-text">sec</span>
-                </div>
-              </div>
-              <input
-                id="loiter-slider"
-                type="range"
-                min="3"
-                max="60"
-                step="1"
-                className="settings-slider"
-                value={loiterSeconds}
-                onChange={(e) => setLoiterSeconds(Number(e.target.value))}
-              />
-            </div>
-
             <div className="section-divider" />
 
-            {/* 3. Restricted Zone Editor Controls (outside video!) */}
+            {/* 2. Zones & Restricted Areas (Unified) */}
             <div className="settings-section">
               <div className="settings-row-between">
-                <h3 className="settings-section-title">Restricted zone</h3>
+                <h3 className="settings-section-title">Zones &amp; Restricted Areas</h3>
                 <span className="chip-subtle tabular-nums">
                   {zoneEditing
                     ? `${draftZone.length} corners`
@@ -857,7 +804,7 @@ export default function LiveMonitorPage({
                   onClick={enterZoneEditor}
                 >
                   <Pentagon size={15} />
-                  Edit Zone
+                  Edit Default Restricted Zone
                 </button>
               ) : (
                 <div className="zone-controls-card">
@@ -925,14 +872,34 @@ export default function LiveMonitorPage({
                   </div>
                 </div>
               )}
+
+              <ZoneEditorToolbar
+                mode={drawMode}
+                onModeChange={changeDrawMode}
+                draft={zoneDraft}
+                zoneName={zoneName}
+                onZoneNameChange={setZoneName}
+                schedule={zoneSchedule}
+                onScheduleChange={setZoneSchedule}
+                inSide={tripwireSide}
+                onFlipDirection={() => setTripwireSide((s) => (s === 'left' ? 'right' : 'left'))}
+                onSave={handleSaveZone}
+                onClear={() => setZoneDraft(EMPTY_DRAFT)}
+                zones={savedZones}
+                onDeleteZone={handleDeleteZone}
+                busy={zoneBusy}
+                sourceKey={sourceKey}
+                inherited={zonesInherited}
+                error={zoneError}
+              />
             </div>
 
             <div className="section-divider" />
 
-            {/* 4. Active Rules Summary */}
+            {/* 3. Detection Rules & Thresholds (Unified) */}
             <div className="settings-section">
               <h3 className="settings-section-title">
-                <ShieldCheck size={14} /> Active rules
+                <ShieldCheck size={14} /> Detection Rules &amp; Thresholds
               </h3>
               <div className="rule-toggle-grid" role="group" aria-label="Detection rule toggles">
                 {RULE_TOGGLES.map((rule) => {
@@ -955,6 +922,37 @@ export default function LiveMonitorPage({
                   );
                 })}
               </div>
+
+              <div className="settings-row-between" style={{ marginTop: 6 }}>
+                <label className="settings-section-title" htmlFor="loiter-slider">
+                  Loitering threshold
+                </label>
+                <div className="threshold-value-wrap">
+                  <input
+                    type="number"
+                    min="1"
+                    max="600"
+                    className="threshold-num tabular-nums"
+                    value={loiterSeconds}
+                    onChange={(e) =>
+                      setLoiterSeconds(Math.max(1, Number(e.target.value) || 10))
+                    }
+                    aria-label="Loitering threshold in seconds"
+                  />
+                  <span className="unit-text">sec</span>
+                </div>
+              </div>
+              <input
+                id="loiter-slider"
+                type="range"
+                min="3"
+                max="60"
+                step="1"
+                className="settings-slider"
+                value={loiterSeconds}
+                onChange={(e) => setLoiterSeconds(Number(e.target.value))}
+              />
+
               <div className="settings-rules-list tabular-nums">
                 <div className="settings-rule-item">
                   <span>

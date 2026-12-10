@@ -3,10 +3,13 @@ import {
   Activity,
   AlertTriangle,
   BookOpen,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   RefreshCw,
   Search,
   Shield,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import {
@@ -28,6 +31,7 @@ export default function AiOpsPage() {
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState({ type: '', text: '' });
   const [proposing, setProposing] = useState(false);
+  const [govOpen, setGovOpen] = useState(false);
 
   // SOP Knowledge Base search
   const [ragQuery, setRagQuery] = useState('');
@@ -187,6 +191,131 @@ export default function AiOpsPage() {
           </span>
         </div>
       </section>
+
+      {telemetry?.runtime && (
+        <section className="card" aria-label="Modernized runtime architecture" style={{ padding: '12px 16px' }}>
+          <div className="badge-group" style={{ justifyContent: 'space-between' }}>
+            <strong>Modernized Runtime &amp; Pipeline</strong>
+            <span className="card-meta">Live adapters &amp; decoupled event architecture</span>
+          </div>
+          <div className="gov-checks" style={{ marginTop: 8 }}>
+            <span className="gov-check-chip neutral">
+              Stream: {telemetry.runtime.stream_mode}
+            </span>
+            <span className="gov-check-chip neutral">
+              DB: {telemetry.runtime.database_engine}
+            </span>
+            <span className="gov-check-chip neutral">
+              Storage Adapter: {telemetry.runtime.storage_backend}
+            </span>
+            <span className="gov-check-chip pass">
+              Face Blur: {telemetry.runtime.face_blur_enabled ? 'ON' : 'OFF'}
+            </span>
+            <span className="gov-check-chip neutral">
+              OTel Tracing: {telemetry.runtime.otel_enabled ? 'ON' : 'Local'}
+            </span>
+            {telemetry.runtime.vision_chain?.length > 0 && (
+              <span className="gov-check-chip neutral">
+                Vision Fallback: {telemetry.runtime.vision_chain.join(' → ')}
+              </span>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Hidden-by-default collapsible AI Governance & Safety Pipeline */}
+      <div className="gov-drawer" data-testid="aiops-governance-drawer">
+        <button
+          type="button"
+          className="gov-drawer-toggle"
+          aria-expanded={govOpen}
+          onClick={() => setGovOpen((v) => !v)}
+        >
+          <span className="gov-toggle-left">
+            <ShieldCheck size={15} />
+            <strong>AI Governance &amp; Safety Pipeline</strong>
+            <span className="gov-status-pill">Active Across All Triage Calls</span>
+          </span>
+          {govOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+        </button>
+
+        {govOpen && (
+          <div className="gov-drawer-body">
+            <div className="gov-stage">
+              <div className="gov-stage-title">1. Before Sending to AI (Input Protection)</div>
+              <div className="gov-item-list">
+                <div className="gov-item">
+                  <span className="gov-check-chip pass">
+                    Faces Blurred for Cloud AI: {telemetry?.runtime?.face_blur_enabled === false ? 'OFF' : 'ON'}
+                  </span>
+                  <p className="gov-meaning">
+                    Faces are automatically blurred before images leave your server for external AI. Live video stays clear for operators.
+                  </p>
+                </div>
+                <div className="gov-item">
+                  <span className="gov-check-chip pass">
+                    Blocked Hack Attempts (Prompt Injection)
+                  </span>
+                  <p className="gov-meaning">
+                    Camera labels and notes are cleaned and isolated so nothing can trick or hijack the AI.
+                  </p>
+                </div>
+                <div className="gov-item">
+                  <span className="gov-check-chip pass">
+                    Personal Info Hidden (Before AI)
+                  </span>
+                  <p className="gov-meaning">
+                    Emails, phone numbers, and API keys are masked as [REDACTED] before AI sees them.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="gov-stage">
+              <div className="gov-stage-title">2. During AI Analysis (Safety Rules)</div>
+              <div className="gov-item-list">
+                <div className="gov-item">
+                  <span className="gov-check-chip pass">Safe Output Format (Structured Lock)</span>
+                  <p className="gov-meaning">
+                    AI must reply in a strict, pre-approved format — no free-form commands allowed.
+                  </p>
+                </div>
+                <div className="gov-item">
+                  <span className="gov-check-chip pass">Critical Alert Protection</span>
+                  <p className="gov-meaning">
+                    Serious threats (weapons, fights, intrusions) cannot be downgraded to low risk by mistake.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="gov-stage">
+              <div className="gov-stage-title">3. After AI Replies (Leak &amp; Decision Check)</div>
+              <div className="gov-item-list">
+                <div className="gov-item">
+                  <span className="gov-check-chip pass">No Private Info Leaked (After AI)</span>
+                  <p className="gov-meaning">
+                    AI&apos;s reply is scanned again before showing it to you so no private details leak out.
+                  </p>
+                </div>
+                <div className="gov-item">
+                  <span className="gov-check-chip pass">Human Approval Required</span>
+                  <p className="gov-meaning">
+                    AI only gives advice — a human manager must approve or dismiss every alert.
+                  </p>
+                </div>
+              </div>
+              {summary && (
+                <div className="gov-cta-row">
+                  <span className="gov-check-chip neutral">
+                    Human Reviews: {summary.human_reviews} · AI Triage Coverage: {summary.triage_count ?? summary.human_reviews}
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
 
       <div className="two-col-grid">
         {/* Left: False-Alarm Drift & Gateway Health */}

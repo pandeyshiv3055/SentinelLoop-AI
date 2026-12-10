@@ -19,6 +19,17 @@ import {
 } from '../api/client';
 import { RULE_FIELD_LABELS, formatTimestamp } from '../utils/formatters';
 
+const WORKFLOW_DISPLAY = {
+  security_ops: {
+    title: 'Standard Incident Response Workflow',
+    flow: 'On Approved → AI Summary → Ticket → Notify → Evidence ZIP · On Dismissed → False Alarm Log',
+  },
+  warehouse_safety: {
+    title: 'Safety & Compliance Escalation Workflow',
+    flow: 'On Approved → AI Summary → Compliance Log → Email Draft → Evidence Pack',
+  },
+};
+
 export default function PlaybooksRulesPage({ rules, onRulesChanged }) {
   const [playbooks, setPlaybooks] = useState([]);
   const [activeInfo, setActiveInfo] = useState({ name: '', dry_run: true });
@@ -142,9 +153,10 @@ export default function PlaybooksRulesPage({ rules, onRulesChanged }) {
         <section className="card">
           <div className="card-header">
             <div className="card-title-group">
-              <h2>Response Playbooks</h2>
+              <h2>Post-Incident Automated Workflows</h2>
               <span className="card-meta">
-                {activeInfo.dry_run ? 'Dry-run mode enabled' : 'Live execution mode'}
+                Runs automatically after an incident is approved or dismissed ·{' '}
+                {activeInfo.dry_run ? 'Dry-run mode' : 'Live execution mode'}
               </span>
             </div>
             <button
@@ -169,15 +181,18 @@ export default function PlaybooksRulesPage({ rules, onRulesChanged }) {
               <div className="playbook-list">
                 {playbooks.map((pb) => {
                   const isActive = activeInfo.name === pb.name;
+                  const meta = WORKFLOW_DISPLAY[pb.name];
                   return (
                     <div key={pb.name} className={`playbook-item ${isActive ? 'active' : ''}`}>
                       <div className="playbook-copy">
                         <div className="badge-group">
-                          <strong>{pb.name}</strong>
+                          <strong>{meta ? meta.title : pb.name}</strong>
+                          <span className="rule-pill tabular-nums">{pb.name}</span>
                           {isActive && <span className="status-chip status-approved">Active</span>}
                           {!pb.valid && <span className="status-chip status-failed">Invalid</span>}
                         </div>
                         <p>{pb.description || pb.error || 'No description provided.'}</p>
+                        {meta && <p className="muted-note">{meta.flow}</p>}
                       </div>
                       <button
                         type="button"

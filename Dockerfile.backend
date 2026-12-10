@@ -9,8 +9,10 @@ WORKDIR /app
 # CPU-only torch keeps the image small; webcams are not available inside containers
 # (use uploaded MP4 files or RTSP sources).
 COPY backend/requirements.txt backend/requirements.txt
+COPY requirements-optional.txt requirements-optional.txt
 RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu \
-    && pip install --no-cache-dir -r backend/requirements.txt
+    && pip install --no-cache-dir -r backend/requirements.txt \
+    && pip install --no-cache-dir -r requirements-optional.txt
 
 COPY backend backend
 COPY knowledge knowledge

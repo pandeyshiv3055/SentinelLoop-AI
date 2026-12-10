@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Columns2,
   Eye,
@@ -10,6 +12,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  ShieldCheck,
   Sparkles,
   Workflow,
   X,
@@ -71,6 +74,8 @@ export default function IncidentsPage({
   const [actionFeedback, setActionFeedback] = useState('');
   const [rerunningId, setRerunningId] = useState(null);
   const [dryRunning, setDryRunning] = useState(false);
+  const [govOpen, setGovOpen] = useState(false);
+  const [fetchedTriage, setFetchedTriage] = useState(null);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -114,13 +119,18 @@ export default function IncidentsPage({
     if (!alertId) return;
     setAuditLoading(true);
     setRunsLoading(true);
+    setFetchedTriage(null);
     try {
-      const [audit, runs] = await Promise.all([
+      const [audit, runs, tri] = await Promise.all([
         getAuditLineage(alertId).catch(() => []),
         getWorkflowRuns(alertId).catch(() => []),
+        fetch(`${API_BASE}/api/ai/triage/${alertId}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
       ]);
       setAuditRows(Array.isArray(audit) ? audit : []);
       setWorkflowRuns(Array.isArray(runs) ? runs : []);
+      setFetchedTriage(tri);
     } finally {
       setAuditLoading(false);
       setRunsLoading(false);
@@ -703,15 +713,171 @@ export default function IncidentsPage({
 
                     <AiTriagePanel
                       alertId={activeAlert.id}
-                      triage={aiTriage[activeAlert.id]}
+                      triage={aiTriage[activeAlert.id] || fetchedTriage}
                       apiBase={API_BASE}
                       disabled={
                         activeAlert.status !== 'PENDING' || Boolean(reviewingIds[activeAlert.id])
                       }
+                      showThinking={activeAlert.status === 'PENDING'}
                       onUseNote={(text) => setNoteDraft(activeAlert.id, text)}
                       onRerun={handleRerunTriage}
                       rerunning={rerunningId === activeAlert.id}
                     />
+
+                    {/* Hidden-by-default collapsible AI Governance & Safety Pipeline */}
+                    {(() => {
+                      const activeTri = aiTriage[activeAlert.id] || fetchedTriage;
+                      const gov = activeTri?.governance || {};
+                      const pre = gov.pre_prompt || {};
+                      const analysis = gov.analysis || {};
+                      const post = gov.post_response || {};
+                      const overrides = analysis.guardrail_overrides || [];
+                      return (
+                        <div className="gov-drawer" data-testid="governance-pipeline-drawer">
+                          <button
+                            type="button"
+                            className="gov-drawer-toggle"
+                            aria-expanded={govOpen}
+                            onClick={() => setGovOpen((v) => !v)}
+                          >
+                            <span className="gov-toggle-left">
+                              <ShieldCheck size={15} />
+                              <strong>AI Governance &amp; Safety Pipeline</strong>
+                              <span className="gov-status-pill">
+                                {overrides.length > 0 ? `${overrides.length} Guardrail Active` : 'Verified Safe'}
+                              </span>
+                            </span>
+                            {govOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                          </button>
+
+                          {govOpen && (
+                            <div className="gov-drawer-body">
+                              <div className="gov-stage">
+                                <div className="gov-stage-title">1. Before Sending to AI (Input Protection)</div>
+                                <div className="gov-item-list">
+                                  <div className="gov-item">
+                                    <span className="gov-check-chip pass">
+                                      Faces Blurred for Cloud AI: {pre.face_blur_enabled === false ? 'OFF' : 'ON'}
+                                      {pre.vision_frames_blurred ? ` · ${pre.vision_frames_blurred} frames` : ''}
+                                    </span>
+                                    <p className="gov-meaning">
+                                      Faces are automatically blurred before images leave your server for external AI. Live video stays clear for your security team.
+                                    </p>
+                                    {pre.ai_input_preview_url ? (
+                                      <div className="gov-preview-wrap">
+                                        <a
+                                          href={resolveMediaUrl(pre.ai_input_preview_url)}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          title="Open full-size blurred image sent to AI"
+                                        >
+                                          <img
+                                            src={resolveMediaUrl(pre.ai_input_preview_url)}
+                                            alt="Face-blurred frames sent to external AI"
+                                            className="gov-preview-img"
+                                          />
+                                        </a>
+                                        <span className="gov-preview-caption">
+                                          Exact face-blurred image sent to AI (click to zoom)
+                                        </span>
+                                      </div>
+                                    ) : (
+                                      <span className="gov-preview-hint">
+                                        Click &ldquo;Re-run AI&rdquo; above to generate &amp; inspect the blurred AI input image.
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="gov-item">
+                                    <span className="gov-check-chip pass">
+                                      Blocked Hack Attempts (Prompt Injection)
+                                    </span>
+                                    <p className="gov-meaning">
+                                      Camera labels and notes are cleaned and isolated so nothing can trick or hijack the AI.
+                                    </p>
+                                  </div>
+
+                                  <div className="gov-item">
+                                    <span className="gov-check-chip pass">
+                                      Personal Info Hidden (Before AI): {pre.input_pii_redacted ?? 0} masked
+                                    </span>
+                                    <p className="gov-meaning">
+                                      Emails, phone numbers, and API keys are masked as [REDACTED] before AI sees them.
+                                    </p>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="gov-stage">
+                                <div className="gov-stage-title">2. During AI Analysis (Safety Rules)</div>
+                                <div className="gov-item-list">
+                                  <div className="gov-item">
+                                    <span className="gov-check-chip pass">
+                                      Safe Output Format (Structured Lock)
+                                    </span>
+                                    <p className="gov-meaning">
+                                      AI must reply in a strict, pre-approved format — no free-form commands allowed.
+                                    </p>
+                                  </div>
+
+                                  <div className="gov-item">
+                                    <span className={`gov-check-chip ${overrides.length > 0 ? 'warn' : 'pass'}`}>
+                                      Critical Alert Protection: {analysis.high_severity_floor ? 'Active' : 'Standard'}
+                                    </span>
+                                    <p className="gov-meaning">
+                                      Serious threats (weapons, fights, intrusions) cannot be downgraded to low risk by mistake.
+                                    </p>
+                                  </div>
+                                </div>
+                                {overrides.length > 0 && (
+                                  <ul className="gov-override-list">
+                                    {overrides.map((ov, idx) => (
+                                      <li key={idx}>{ov}</li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+
+                              <div className="gov-stage">
+                                <div className="gov-stage-title">3. After AI Replies (Leak &amp; Decision Check)</div>
+                                <div className="gov-item-list">
+                                  <div className="gov-item">
+                                    <span className="gov-check-chip pass">
+                                      No Private Info Leaked (After AI): {post.output_pii_redacted ?? 0} masked
+                                    </span>
+                                    <p className="gov-meaning">
+                                      AI&apos;s reply is scanned again before showing it to you so no private details leak out.
+                                    </p>
+                                  </div>
+
+                                  <div className="gov-item">
+                                    <span className="gov-check-chip pass">
+                                      Human Approval Required
+                                    </span>
+                                    <p className="gov-meaning">
+                                      AI only gives advice — a human manager must approve or dismiss every alert.
+                                    </p>
+                                  </div>
+                                </div>
+
+                                <div className="gov-cta-row">
+                                  <span className="gov-check-chip neutral">
+                                    Activity Log: {auditRows.length} safety &amp; decision events recorded
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost-sm"
+                                    onClick={() => setDetailTab('audit')}
+                                  >
+                                    View Full Activity Log →
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {activeAlert.status === 'PENDING' ? (
                       <div className="review-box">

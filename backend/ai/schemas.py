@@ -1,5 +1,5 @@
 """Pydantic models for AI inputs/outputs."""
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -140,6 +140,7 @@ class TriageResult(BaseModel):
     prompt_version: str = ""
     degraded: bool = False
     requires_human: bool = True
+    governance: Dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("risk_score")
     @classmethod

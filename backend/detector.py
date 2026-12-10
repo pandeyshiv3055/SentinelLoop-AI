@@ -269,10 +269,14 @@ def _open_video_capture(
         return None, None, False, None
 
     is_file = os.path.isfile(cleaned)
+    if cleaned.lower().startswith("rtsp://"):
+        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay")
     cap = None
     try:
         cap = cv2.VideoCapture(cleaned)
         if cap is not None and cap.isOpened():
+            if not is_file:
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             ret, frame = cap.read()
             if (
                 ret
@@ -1023,36 +1027,40 @@ class VideoMonitorService:
 
         # ---- Tripwires (directional gate entry)
         crossers = set()
+        gate_enabled = self.rule_enabled("UNAUTHORIZED_GATE_ENTRY")
         for tid, box in persons.items():
             cur = foot_point(box)
             prev = self.prev_foot.get(tid)
-            for tw in geometry["tripwires"]:
-                direction = tripwire_crossing(prev, cur, tw["p1"], tw["p2"], tw["in_side"])
-                if direction is None:
-                    continue
-                zone = tw["zone"]
-                crossers.add(tid)
-                self.tripwire_flash[int(zone.get("id", 0))] = (now_ts, direction)
-                tags[tid].append(f"GATE {direction}")
-                mode = zone.get("schedule_mode", "ALWAYS")
-                hours = zone.get("active_hours") or {}
-                if direction == "IN" and schedule_active(mode, hours, datetime.now()):
-                    window = "" if mode == "ALWAYS" else f" during restricted hours ({hours.get('start', '18:00')}-{hours.get('end', '08:00')})"
-                    summary = f"Person #{tid} crossed gate tripwire '{zone.get('name', 'Gate')}' in the ENTRY (IN) direction{window}."
-                    pending.append(
-                        (
-                            "UNAUTHORIZED_GATE_ENTRY",
-                            "HIGH",
-                            tid,
-                            person_conf.get(tid, 0.0),
-                            summary,
-                            {"zone_name": zone.get("name"), "direction": "IN", "schedule_mode": mode},
+            if gate_enabled:
+                for tw in geometry["tripwires"]:
+                    direction = tripwire_crossing(prev, cur, tw["p1"], tw["p2"], tw["in_side"])
+                    if direction is None:
+                        continue
+                    zone = tw["zone"]
+                    crossers.add(tid)
+                    self.tripwire_flash[int(zone.get("id", 0))] = (now_ts, direction)
+                    tags[tid].append(f"GATE {direction}")
+                    mode = zone.get("schedule_mode", "ALWAYS")
+                    hours = zone.get("active_hours") or {}
+                    if direction == "IN" and schedule_active(mode, hours, datetime.now()):
+                        window = "" if mode == "ALWAYS" else f" during restricted hours ({hours.get('start', '18:00')}-{hours.get('end', '08:00')})"
+                        summary = f"Person #{tid} crossed gate tripwire '{zone.get('name', 'Gate')}' in the ENTRY (IN) direction{window}."
+                        pending.append(
+                            (
+                                "UNAUTHORIZED_GATE_ENTRY",
+                                "HIGH",
+                                tid,
+                                person_conf.get(tid, 0.0),
+                                summary,
+                                {"zone_name": zone.get("name"), "direction": "IN", "schedule_mode": mode},
+                            )
                         )
-                    )
             self.prev_foot[tid] = cur
 
         # ---- Restricted polygons + loitering
         persons_in_zone = set()
+        restricted_enabled = self.rule_enabled("RESTRICTED_ZONE_INTRUSION")
+        loitering_enabled = self.rule_enabled("LOITERING_DETECTED")
         for tid, box in persons.items():
             cx, cy = box_center(box)
             foot = foot_point(box)
@@ -1062,42 +1070,43 @@ class VideoMonitorService:
             dwell_total = now_ts - self.person_first_seen[tid]
             tags[tid].insert(0, f"{dwell_total:.1f}s")
 
-            hit = None
-            for rz in geometry["restricted"]:
-                zone = rz["zone"]
-                if not schedule_active(zone.get("schedule_mode", "ALWAYS"), zone.get("active_hours"), datetime.now()):
-                    continue
-                if self._point_in_polygon(rz["poly"], (cx, cy)) or self._point_in_polygon(rz["poly"], foot):
-                    hit = rz
-                    break
-            if hit is not None:
-                persons_in_zone.add(tid)
-                consec = self.zone_consecutive_counts.get(tid, 0) + 1
-                self.zone_consecutive_counts[tid] = consec
-                self.zone_entry_timestamps.setdefault(tid, now_ts)
-                zone_dwell = now_ts - self.zone_entry_timestamps[tid]
-                if consec >= hit["min_frames"]:
-                    intruded_zone_ids.add(int(hit["zone"].get("id", 0)))
-                    tags[tid].append("INTRUSION")
-                    zname = hit["zone"].get("name", "Restricted Zone A")
-                    summary = (
-                        f"Person #{tid} entered {zname} and remained for "
-                        f"{max(zone_dwell, consec / 15.0):.1f}s ({consec} consecutive frames)."
-                    )
-                    pending.append(
-                        (
-                            "RESTRICTED_ZONE_INTRUSION",
-                            "HIGH",
-                            tid,
-                            person_conf.get(tid, 0.0),
-                            summary,
-                            {"zone_name": zname, "consecutive_frames": consec},
+            if restricted_enabled:
+                hit = None
+                for rz in geometry["restricted"]:
+                    zone = rz["zone"]
+                    if not schedule_active(zone.get("schedule_mode", "ALWAYS"), zone.get("active_hours"), datetime.now()):
+                        continue
+                    if self._point_in_polygon(rz["poly"], (cx, cy)) or self._point_in_polygon(rz["poly"], foot):
+                        hit = rz
+                        break
+                if hit is not None:
+                    persons_in_zone.add(tid)
+                    consec = self.zone_consecutive_counts.get(tid, 0) + 1
+                    self.zone_consecutive_counts[tid] = consec
+                    self.zone_entry_timestamps.setdefault(tid, now_ts)
+                    zone_dwell = now_ts - self.zone_entry_timestamps[tid]
+                    if consec >= hit["min_frames"]:
+                        intruded_zone_ids.add(int(hit["zone"].get("id", 0)))
+                        tags[tid].append("INTRUSION")
+                        zname = hit["zone"].get("name", "Restricted Zone A")
+                        summary = (
+                            f"Person #{tid} entered {zname} and remained for "
+                            f"{max(zone_dwell, consec / 15.0):.1f}s ({consec} consecutive frames)."
                         )
-                    )
-                else:
-                    tags[tid].append(f"ZONE {consec}/{hit['min_frames']}f")
+                        pending.append(
+                            (
+                                "RESTRICTED_ZONE_INTRUSION",
+                                "HIGH",
+                                tid,
+                                person_conf.get(tid, 0.0),
+                                summary,
+                                {"zone_name": zname, "consecutive_frames": consec},
+                            )
+                        )
+                    else:
+                        tags[tid].append(f"ZONE {consec}/{hit['min_frames']}f")
 
-            if dwell_total >= self.loiter_threshold_sec:
+            if loitering_enabled and dwell_total >= self.loiter_threshold_sec:
                 tags[tid].append("LOITERING")
                 summary = (
                     f"Person #{tid} remained in the monitored scene for "
@@ -1113,7 +1122,7 @@ class VideoMonitorService:
                 self.zone_entry_timestamps.pop(tracked_pid, None)
 
         # ---- Unattended bags
-        if has_tracks:
+        if has_tracks and self.rule_enabled("UNATTENDED_OBJECT"):
             for idx in range(len(detections)):
                 cls_id = int(detections.class_id[idx])
                 raw_tid = detections.tracker_id[idx]
@@ -1147,34 +1156,35 @@ class VideoMonitorService:
                     bag_labels[tid] = f"#{tid} {bag_name} {conf:.0%} [Attended]"
 
         # ---- Protected asset zones (theft)
-        for zid, mon in self.asset_monitors.items():
-            for ev in mon.update(now_ts, asset_obs, persons, crossers):
-                self.asset_alarm_until[zid] = now_ts + 4.0
-                suspect = int(ev["suspect_tracker_id"])
-                how = {
-                    "crossed_tripwire": "crossed a gate tripwire",
-                    "moved_away": "moved away from the zone",
-                    "left_camera_view": "left the camera view",
-                }.get(ev["exit_mode"], ev["exit_mode"])
-                summary = (
-                    f"Protected {ev['missing_asset']} disappeared from '{ev['zone_name']}' and person #{suspect} "
-                    f"(last near the zone) {how} {ev['seconds_since_removal']:.1f}s later."
-                )
-                pending.append(
-                    (
-                        "THEFT_DETECTED",
-                        "HIGH",
-                        suspect,
-                        max(person_conf.get(suspect, 0.0), 0.6),
-                        summary,
-                        {
-                            "zone_name": ev["zone_name"],
-                            "missing_asset": ev["missing_asset"],
-                            "suspect_tracker_id": suspect,
-                            "exit_mode": ev["exit_mode"],
-                        },
+        if self.rule_enabled("THEFT_DETECTED"):
+            for zid, mon in self.asset_monitors.items():
+                for ev in mon.update(now_ts, asset_obs, persons, crossers):
+                    self.asset_alarm_until[zid] = now_ts + 4.0
+                    suspect = int(ev["suspect_tracker_id"])
+                    how = {
+                        "crossed_tripwire": "crossed a gate tripwire",
+                        "moved_away": "moved away from the zone",
+                        "left_camera_view": "left the camera view",
+                    }.get(ev["exit_mode"], ev["exit_mode"])
+                    summary = (
+                        f"Protected {ev['missing_asset']} disappeared from '{ev['zone_name']}' and person #{suspect} "
+                        f"(last near the zone) {how} {ev['seconds_since_removal']:.1f}s later."
                     )
-                )
+                    pending.append(
+                        (
+                            "THEFT_DETECTED",
+                            "HIGH",
+                            suspect,
+                            max(person_conf.get(suspect, 0.0), 0.6),
+                            summary,
+                            {
+                                "zone_name": ev["zone_name"],
+                                "missing_asset": ev["missing_asset"],
+                                "suspect_tracker_id": suspect,
+                                "exit_mode": ev["exit_mode"],
+                            },
+                        )
+                    )
 
         # ---- Fighting / assault (pose kinematics)
         if self.rule_enabled("FIGHTING_DETECTED") and self._pose_model is not None and persons:
@@ -1251,66 +1261,69 @@ class VideoMonitorService:
         annotated = frame.copy()
 
         # 1. Restricted polygons
-        for rz in geometry["restricted"]:
-            alarm = int(rz["zone"].get("id", 0)) in analysis["intruded_zone_ids"]
-            color = COLOR_ALARM if alarm else COLOR_RESTRICTED
-            overlay = annotated.copy()
-            cv2.fillPoly(overlay, [rz["poly"]], color)
-            alpha = 0.18 if alarm else 0.11
-            cv2.addWeighted(overlay, alpha, annotated, 1.0 - alpha, 0, annotated)
-            cv2.polylines(annotated, [rz["poly"]], isClosed=True, color=color, thickness=2, lineType=cv2.LINE_AA)
-            title = str(rz["zone"].get("name", "Restricted Zone A")).upper()
-            self._draw_tag(
-                annotated,
-                f"{title} - INTRUSION!" if alarm else title,
-                (int(rz["poly"][0][0]), int(rz["poly"][0][1]) - 8),
-                color,
-                0.52,
-            )
+        if self.rule_enabled("RESTRICTED_ZONE_INTRUSION"):
+            for rz in geometry["restricted"]:
+                alarm = int(rz["zone"].get("id", 0)) in analysis["intruded_zone_ids"]
+                color = COLOR_ALARM if alarm else COLOR_RESTRICTED
+                overlay = annotated.copy()
+                cv2.fillPoly(overlay, [rz["poly"]], color)
+                alpha = 0.18 if alarm else 0.11
+                cv2.addWeighted(overlay, alpha, annotated, 1.0 - alpha, 0, annotated)
+                cv2.polylines(annotated, [rz["poly"]], isClosed=True, color=color, thickness=2, lineType=cv2.LINE_AA)
+                title = str(rz["zone"].get("name", "Restricted Zone A")).upper()
+                self._draw_tag(
+                    annotated,
+                    f"{title} - INTRUSION!" if alarm else title,
+                    (int(rz["poly"][0][0]), int(rz["poly"][0][1]) - 8),
+                    color,
+                    0.52,
+                )
 
         # 2. Protected asset zones (emerald)
-        for a in geometry["assets"]:
-            zid = int(a["zone"].get("id", 0))
-            mon = self.asset_monitors.get(zid)
-            alarm = self.asset_alarm_until.get(zid, 0.0) > now_ts
-            color = COLOR_ALARM if alarm else COLOR_ASSET
-            overlay = annotated.copy()
-            cv2.fillPoly(overlay, [a["poly"]], color)
-            cv2.addWeighted(overlay, 0.14, annotated, 0.86, 0, annotated)
-            cv2.polylines(annotated, [a["poly"]], isClosed=True, color=color, thickness=2, lineType=cv2.LINE_AA)
-            if mon is None:
-                state = ""
-            elif mon.state == "ARMED":
-                state = f" [ARMED {len(mon.baseline)} item{'s' if len(mon.baseline) != 1 else ''}]"
-            else:
-                state = f" [{mon.state}]"
-            label = "THEFT ALERT" if alarm else f"PROTECTED ASSET: {a['zone'].get('name', '')}{state}"
-            self._draw_tag(annotated, label, (int(a["poly"][0][0]), int(a["poly"][0][1]) - 8), color, 0.48)
+        if self.rule_enabled("THEFT_DETECTED"):
+            for a in geometry["assets"]:
+                zid = int(a["zone"].get("id", 0))
+                mon = self.asset_monitors.get(zid)
+                alarm = self.asset_alarm_until.get(zid, 0.0) > now_ts
+                color = COLOR_ALARM if alarm else COLOR_ASSET
+                overlay = annotated.copy()
+                cv2.fillPoly(overlay, [a["poly"]], color)
+                cv2.addWeighted(overlay, 0.14, annotated, 0.86, 0, annotated)
+                cv2.polylines(annotated, [a["poly"]], isClosed=True, color=color, thickness=2, lineType=cv2.LINE_AA)
+                if mon is None:
+                    state = ""
+                elif mon.state == "ARMED":
+                    state = f" [ARMED {len(mon.baseline)} item{'s' if len(mon.baseline) != 1 else ''}]"
+                else:
+                    state = f" [{mon.state}]"
+                label = "THEFT ALERT" if alarm else f"PROTECTED ASSET: {a['zone'].get('name', '')}{state}"
+                self._draw_tag(annotated, label, (int(a["poly"][0][0]), int(a["poly"][0][1]) - 8), color, 0.48)
 
         # 3. Directional tripwires (amber line + cyan arrow toward the ENTRY side)
-        for tw in geometry["tripwires"]:
-            zid = int(tw["zone"].get("id", 0))
-            p1 = (int(tw["p1"][0]), int(tw["p1"][1]))
-            p2 = (int(tw["p2"][0]), int(tw["p2"][1]))
-            flash = self.tripwire_flash.get(zid)
-            crossed_in = flash is not None and flash[1] == "IN" and (now_ts - flash[0]) < 1.5
-            color = COLOR_ALARM if crossed_in else COLOR_TRIPWIRE
-            cv2.line(annotated, p1, p2, color, 3, cv2.LINE_AA)
-            for p in (p1, p2):
-                cv2.circle(annotated, p, 6, color, -1, cv2.LINE_AA)
-            mx, my = (p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2
-            nx, ny = tripwire_normal(tw["p1"], tw["p2"], tw["in_side"])
-            tip = (int(mx + 46 * nx), int(my + 46 * ny))
-            cv2.arrowedLine(annotated, (mx, my), tip, COLOR_TRIPWIRE_ARROW, 3, cv2.LINE_AA, tipLength=0.35)
-            cv2.putText(annotated, "ENTRY (IN)", (tip[0] + 6, tip[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
-                        COLOR_TRIPWIRE_ARROW, 2, cv2.LINE_AA)
-            self._draw_tag(
-                annotated,
-                f"GATE TRIPWIRE [ENTRY GUARD] {tw['zone'].get('name', '')}".strip(),
-                (min(p1[0], p2[0]), min(p1[1], p2[1]) - 10),
-                color,
-                0.46,
-            )
+        if self.rule_enabled("UNAUTHORIZED_GATE_ENTRY"):
+            for tw in geometry["tripwires"]:
+                zid = int(tw["zone"].get("id", 0))
+                p1 = (int(tw["p1"][0]), int(tw["p1"][1]))
+                p2 = (int(tw["p2"][0]), int(tw["p2"][1]))
+                flash = self.tripwire_flash.get(zid)
+                crossed_in = flash is not None and flash[1] == "IN" and (now_ts - flash[0]) < 1.5
+                color = COLOR_ALARM if crossed_in else COLOR_TRIPWIRE
+                cv2.line(annotated, p1, p2, color, 3, cv2.LINE_AA)
+                for p in (p1, p2):
+                    cv2.circle(annotated, p, 6, color, -1, cv2.LINE_AA)
+                mx, my = (p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2
+                nx, ny = tripwire_normal(tw["p1"], tw["p2"], tw["in_side"])
+                tip = (int(mx + 46 * nx), int(my + 46 * ny))
+                cv2.arrowedLine(annotated, (mx, my), tip, COLOR_TRIPWIRE_ARROW, 3, cv2.LINE_AA, tipLength=0.35)
+                cv2.putText(annotated, "ENTRY (IN)", (tip[0] + 6, tip[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                            COLOR_TRIPWIRE_ARROW, 2, cv2.LINE_AA)
+                self._draw_tag(
+                    annotated,
+                    f"GATE TRIPWIRE [ENTRY GUARD] {tw['zone'].get('name', '')}".strip(),
+                    (min(p1[0], p2[0]), min(p1[1], p2[1]) - 10),
+                    color,
+                    0.46,
+                )
 
         # 4. Tracked boxes + labels
         if len(detections) > 0:

@@ -58,7 +58,7 @@ locals {
 
 resource "docker_container" "backend" {
   name    = "${var.project_name}-backend"
-  image   = docker_image.backend.image_id
+  image   = "${var.project_name}-backend:local"
   restart = "unless-stopped"
 
   env = local.backend_env
@@ -122,6 +122,7 @@ resource "docker_container" "backend" {
   }
 
   depends_on = [
+    terraform_data.backend_build,
     docker_container.postgres,
     docker_container.minio_init,
     docker_container.phoenix,
@@ -134,7 +135,7 @@ resource "docker_container" "backend" {
 
 resource "docker_container" "frontend" {
   name    = "${var.project_name}-frontend"
-  image   = docker_image.frontend.image_id
+  image   = "${var.project_name}-frontend:local"
   restart = "unless-stopped"
 
   ports {
@@ -166,6 +167,7 @@ resource "docker_container" "frontend" {
   }
 
   depends_on = [
+    terraform_data.frontend_build,
     docker_container.backend,
   ]
 }

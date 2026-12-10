@@ -7,7 +7,7 @@ variable "project_name" {
 variable "docker_host" {
   description = "Docker daemon endpoint. Defaults to Windows named pipe; override to unix:///var/run/docker.sock on Linux/macOS."
   type        = string
-  default     = "npipe:////.//pipe//docker_engine"
+  default     = "npipe:////./pipe/dockerDesktopLinuxEngine"
 }
 
 # ------------------------------------------------------------------------------
@@ -129,13 +129,13 @@ variable "gateway_fake" {
 variable "llm_vision_models" {
   description = "Comma-separated LiteLLM vision model priority list."
   type        = string
-  default     = "gemini/gemini-2.5-flash,gemini/gemini-2.0-flash,ollama/llava"
+  default     = "groq/qwen/qwen3.8-27b,gemini/gemini-2.5-flash,gemini/gemini-2.0-flash"
 }
 
 variable "llm_text_models" {
   description = "Comma-separated LiteLLM text model priority list."
   type        = string
-  default     = "gemini/gemini-2.5-flash,gemini/gemini-2.0-flash,ollama/llama3.1"
+  default     = "groq/openai/gpt-oss-120b,groq/openai/gpt-oss-20b,gemini/gemini-2.5-flash"
 }
 
 variable "ollama_base_url" {
@@ -227,4 +227,16 @@ variable "openrouter_api_key" {
   type        = string
   default     = ""
   sensitive   = true
+}
+
+variable "enable_rtsp_bridge" {
+  description = "Provision a MediaMTX RTSP server (:8554) so the Windows host webcam can stream into Docker via scripts/start_webcam_rtsp.ps1."
+  type        = bool
+  default     = true
+}
+
+variable "rtsp_port" {
+  description = "Host port mapped to the MediaMTX RTSP server (container port 8554)."
+  type        = number
+  default     = 8554
 }
