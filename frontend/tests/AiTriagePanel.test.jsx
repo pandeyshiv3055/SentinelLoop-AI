@@ -28,6 +28,16 @@ describe('AiTriagePanel', () => {
     expect(container).toBeEmptyDOMElement();
   });
 
+  it('shows thinking state while waiting when showThinking is enabled', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false, json: async () => ({}) });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<AiTriagePanel alertId={7} apiBase="http://api" showThinking onUseNote={() => {}} />);
+    expect(screen.getByTestId('ai-triage-thinking')).toBeInTheDocument();
+    expect(screen.getByText(/thinking/i)).toBeInTheDocument();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('http://api/api/ai/triage/7'));
+    expect(screen.getByTestId('ai-triage-thinking')).toBeInTheDocument();
+  });
+
   it('shows risk, recommendation, citations and the AI disclaimer from props', () => {
     vi.stubGlobal('fetch', vi.fn());
     render(<AiTriagePanel alertId={7} triage={TRIAGE} apiBase="http://api" onUseNote={() => {}} />);

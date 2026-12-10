@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     GEMINI_API_KEY: Optional[str] = None
     OPENAI_API_KEY: Optional[str] = None
+    GROQ_API_KEY: Optional[str] = None
+    OPENROUTER_API_KEY: Optional[str] = None
     LLM_TIMEOUT_SEC: float = 20.0
     # Multi-frame grids are larger than text prompts: give vision calls more headroom before falling back.
     LLM_VISION_TIMEOUT_SEC: float = 45.0

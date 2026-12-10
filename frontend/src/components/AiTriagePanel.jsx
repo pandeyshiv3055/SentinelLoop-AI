@@ -21,26 +21,50 @@ export default function AiTriagePanel({
   disabled,
   onRerun,
   rerunning = false,
+  showThinking = false,
 }) {
   const [fetched, setFetched] = useState(null);
+  const [loading, setLoading] = useState(false);
   const [expandedCite, setExpandedCite] = useState(null);
 
   useEffect(() => {
     if (triage) return undefined;
     let cancelled = false;
+    setLoading(true);
     fetch(`${apiBase}/api/ai/triage/${alertId}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!cancelled && data) setFetched(data);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
     return () => {
       cancelled = true;
     };
   }, [alertId, apiBase, triage]);
 
   const data = triage || fetched;
-  if (!data) return null;
+  if (!data) {
+    if (!showThinking && !rerunning) return null;
+    return (
+      <div className="ai-triage ai-triage-thinking" data-testid="ai-triage-thinking">
+        <div className="ai-triage-head">
+          <Bot size={14} />
+          <strong>AI triage</strong>
+          <span className="ai-thinking-pill">
+            <RefreshCw size={11} className="spin" /> Thinking…
+          </span>
+        </div>
+        <p className="ai-thinking-text">
+          {loading
+            ? 'Checking AI triage status…'
+            : 'Analyzing keyframes, behavioral context & SOPs…'}
+        </p>
+      </div>
+    );
+  }
 
   const level = String(data.risk_level || 'MEDIUM').toLowerCase();
   const citations = data.sop_citations || [];

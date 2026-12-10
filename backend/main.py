@@ -502,7 +502,7 @@ async def stream_mjpeg_feed(request: Request):
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n\r\n" + jpeg_bytes + b"\r\n"
                     )
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(0.015)
 
             # When stopped or on camera error (and not Ctrl+C shutdown), emit one final diagnostic JPEG
             # with the closing multipart boundary and terminate the HTTP response cleanly.

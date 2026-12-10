@@ -49,6 +49,10 @@ def provider_available(model: str, settings: Settings) -> bool:
         return bool(settings.GEMINI_API_KEY)
     if m.startswith(("openai/", "gpt")):
         return bool(settings.OPENAI_API_KEY)
+    if m.startswith("groq/"):
+        return bool(settings.GROQ_API_KEY)
+    if m.startswith("openrouter/"):
+        return bool(settings.OPENROUTER_API_KEY)
     return False
 
 
@@ -85,6 +89,10 @@ async def _litellm_completion(model: str, messages: List[dict], timeout: float) 
         kwargs["api_key"] = settings.GEMINI_API_KEY
     elif model.startswith(("openai/", "gpt")) and settings.OPENAI_API_KEY:
         kwargs["api_key"] = settings.OPENAI_API_KEY
+    elif model.startswith("groq/") and settings.GROQ_API_KEY:
+        kwargs["api_key"] = settings.GROQ_API_KEY
+    elif model.startswith("openrouter/") and settings.OPENROUTER_API_KEY:
+        kwargs["api_key"] = settings.OPENROUTER_API_KEY
     resp = await litellm.acompletion(**kwargs)
     text = resp.choices[0].message.content or ""
     usage = getattr(resp, "usage", None)
@@ -219,7 +227,7 @@ class LLMGateway:
             res = GatewayResult(
                 error="no_provider_available",
                 error_detail=(
-                    f"No usable {task} model among {configured or '[]'}: check GEMINI_API_KEY / OPENAI_API_KEY, "
+                    f"No usable {task} model among {configured or '[]'}: check GEMINI_API_KEY / GROQ_API_KEY / OPENAI_API_KEY, "
                     f"REMOTE_VLM_ALLOWED and LLM_{'VISION' if task == 'vision' else 'TEXT'}_MODELS."
                 ),
             )

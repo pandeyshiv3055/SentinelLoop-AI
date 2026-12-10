@@ -1398,7 +1398,7 @@ class VideoMonitorService:
             native_fps = cap.get(cv2.CAP_PROP_FPS)
             if not native_fps or math.isnan(native_fps) or native_fps <= 1.0 or native_fps > 120.0:
                 native_fps = 24.0
-            target_frame_interval = 1.0 / min(max(native_fps, 15.0), 30.0)
+            target_frame_interval = 1.0 / min(max(native_fps, 20.0), 30.0)
 
             tracker = sv.ByteTrack()
             box_annotator = sv.BoxAnnotator(thickness=2)
@@ -1411,120 +1411,200 @@ class VideoMonitorService:
             ema_fps = 0.0
             prev_loop_ts = time.monotonic()
 
-            while not stop_event.is_set():
-                frame_start_ts = time.monotonic()
-                if buffered_first_frame is not None:
-                    ret, frame = True, buffered_first_frame
-                    buffered_first_frame = None
-                else:
-                    ret, frame = cap.read()
+            # Decouple 25-30 FPS capture/display from CPU-bound YOLO/Pose/Weapon inference
+            slot_lock = threading.Lock()
+            frame_ready = threading.Event()
+            pending_job: Optional[tuple] = None
+            reset_requested = False
+            latest_detections = sv.Detections.empty()
+            latest_analysis: dict = {
+                "intruded_zone_ids": set(),
+                "labels": [],
+                "poses": {},
+                "active_tracks": 0,
+                "pending": [],
+            }
+            inf_ema_fps = 0.0
 
-                if not ret or frame is None:
-                    if is_local_file:
-                        # Seamlessly loop uploaded MP4 test video for continuous inspection & post-trigger buffer
-                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            def _inference_worker() -> None:
+                nonlocal pending_job, reset_requested, latest_detections, latest_analysis, inf_ema_fps
+                worker_box_ann = sv.BoxAnnotator(thickness=2)
+                worker_lbl_ann = sv.LabelAnnotator(text_scale=0.5, text_thickness=1, text_padding=5)
+                prev_inf_ts = time.monotonic()
+                while not stop_event.is_set():
+                    frame_ready.wait(timeout=0.2)
+                    if stop_event.is_set():
+                        break
+                    with slot_lock:
+                        job = pending_job
+                        pending_job = None
+                        do_reset = reset_requested
+                        reset_requested = False
+                        frame_ready.clear()
+
+                    if do_reset:
                         tracker.reset()
                         self._reset_tracking_state()
+                        with slot_lock:
+                            latest_detections = sv.Detections.empty()
+                            latest_analysis = {
+                                "intruded_zone_ids": set(),
+                                "labels": [],
+                                "poses": {},
+                                "active_tracks": 0,
+                                "pending": [],
+                            }
+
+                    if job is None:
                         continue
+
+                    inf_frame, inf_geom, inf_ts = job
+                    try:
+                        self._frame_index += 1
+                        results = model.predict(
+                            source=inf_frame,
+                            conf=0.30,
+                            classes=MONITORED_CLASSES,
+                            imgsz=640,
+                            verbose=False,
+                        )[0]
+                        raw_det = sv.Detections.from_ultralytics(results)
+                        det = tracker.update_with_detections(raw_det)
+
+                        inf_now = time.monotonic()
+                        inf_dt = max(inf_now - prev_inf_ts, 1e-4)
+                        prev_inf_ts = inf_now
+                        inst_inf = 1.0 / inf_dt
+                        inf_ema_fps = inst_inf if inf_ema_fps == 0.0 else (0.8 * inf_ema_fps + 0.2 * inst_inf)
+
+                        anal = self._analyze_frame(inf_frame, raw_det, det, inf_geom, inf_ts, inf_ema_fps)
+                        self._prune_stale_state(inf_ts)
+
+                        if anal["pending"]:
+                            snap = self._annotate(
+                                inf_frame, det, anal, inf_geom, worker_box_ann, worker_lbl_ann, inf_ts
+                            )
+                            for rule_type, severity, tid, conf, summary, meta in anal["pending"]:
+                                self._maybe_trigger_alert(
+                                    rule_type=rule_type,
+                                    severity=severity,
+                                    tracker_id=tid,
+                                    confidence=conf,
+                                    summary=summary,
+                                    now_ts=inf_ts,
+                                    annotated_frame=snap,
+                                    metadata=meta,
+                                )
+
+                        with slot_lock:
+                            latest_detections = det
+                            latest_analysis = anal
+                    except Exception as exc:
+                        logger.warning("Async inference worker error: %s", exc)
+
+            inf_thread = threading.Thread(target=_inference_worker, name="gv-inference", daemon=True)
+            inf_thread.start()
+
+            try:
+                while not stop_event.is_set():
+                    frame_start_ts = time.monotonic()
+                    if buffered_first_frame is not None:
+                        ret, frame = True, buffered_first_frame
+                        buffered_first_frame = None
                     else:
-                        logger.warning("Video stream ended or failed reading frame from %s", self._source)
-                        break
+                        ret, frame = cap.read()
 
-                h, w = frame.shape[:2]
-                # Downscale oversized 4K/1080p frames slightly for responsive real-time CPU/GPU inference
-                if w > 1280:
-                    scale = 1280.0 / float(w)
-                    frame = cv2.resize(
-                        frame,
-                        (1280, max(2, int(round(h * scale)))),
-                        interpolation=cv2.INTER_AREA,
-                    )
+                    if not ret or frame is None:
+                        if is_local_file:
+                            # Seamlessly loop uploaded MP4 test video for continuous inspection & post-trigger buffer
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                            with slot_lock:
+                                pending_job = None
+                                reset_requested = True
+                            frame_ready.set()
+                            continue
+                        else:
+                            logger.warning("Video stream ended or failed reading frame from %s", self._source)
+                            break
+
                     h, w = frame.shape[:2]
+                    # Downscale oversized 4K/1080p frames slightly for responsive real-time CPU/GPU inference
+                    if w > 1280:
+                        scale = 1280.0 / float(w)
+                        frame = cv2.resize(
+                            frame,
+                            (1280, max(2, int(round(h * scale)))),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                        h, w = frame.shape[:2]
 
-                with self._zones_lock:
-                    zones_version = self._zones_version
-                    zone_defs = list(self._zone_defs)
-                if (w, h) != cached_wh or geometry is None or zones_version != geometry_version:
-                    cached_wh = (w, h)
-                    geometry_version = zones_version
-                    geometry = self._build_geometry(zone_defs, w, h)
+                    with self._zones_lock:
+                        zones_version = self._zones_version
+                        zone_defs = list(self._zone_defs)
+                    if (w, h) != cached_wh or geometry is None or zones_version != geometry_version:
+                        cached_wh = (w, h)
+                        geometry_version = zones_version
+                        geometry = self._build_geometry(zone_defs, w, h)
 
-                now_ts = time.monotonic()
-                self._frame_index += 1
+                    now_ts = time.monotonic()
+                    with slot_lock:
+                        pending_job = (frame.copy(), geometry, now_ts)
+                        cur_detections = latest_detections
+                        cur_analysis = latest_analysis
+                        cur_inf_fps = inf_ema_fps
+                    frame_ready.set()
 
-                results = model.predict(
-                    source=frame,
-                    conf=0.30,
-                    classes=MONITORED_CLASSES,
-                    verbose=False,
-                )[0]
-                raw_detections = sv.Detections.from_ultralytics(results)
-                detections = tracker.update_with_detections(raw_detections)
+                    annotated = self._annotate(
+                        frame, cur_detections, cur_analysis, geometry, box_annotator, label_annotator, now_ts
+                    )
+                    active_track_count = cur_analysis["active_tracks"]
 
-                analysis = self._analyze_frame(frame, raw_detections, detections, geometry, now_ts, ema_fps)
-                self._prune_stale_state(now_ts)
-                annotated = self._annotate(
-                    frame, detections, analysis, geometry, box_annotator, label_annotator, now_ts
-                )
-                active_track_count = analysis["active_tracks"]
+                    # Compute smoothed display FPS & render compact top-left telemetry HUD
+                    loop_now = time.monotonic()
+                    dt = max(loop_now - prev_loop_ts, 1e-4)
+                    prev_loop_ts = loop_now
+                    inst_fps = 1.0 / dt
+                    ema_fps = inst_fps if ema_fps == 0.0 else (0.85 * ema_fps + 0.15 * inst_fps)
 
-                # Compute smoothed FPS & render compact top-left telemetry HUD
-                loop_now = time.monotonic()
-                dt = max(loop_now - prev_loop_ts, 1e-4)
-                prev_loop_ts = loop_now
-                inst_fps = 1.0 / dt
-                ema_fps = inst_fps if ema_fps == 0.0 else (0.85 * ema_fps + 0.15 * inst_fps)
-
-                hud_text = (
-                    f"GUARDVISION LIVE | {self._display_source} | "
-                    f"{ema_fps:.1f} FPS | Tracks: {active_track_count} | "
-                    f"Pose: {'ON' if self._pose_model is not None else 'OFF'}"
-                )
-                (hw, hh), _ = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-                cv2.rectangle(annotated, (12, 12), (26 + hw, 26 + hh), (15, 23, 42), -1)
-                cv2.putText(
-                    annotated,
-                    hud_text,
-                    (19, 19 + hh),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    (248, 250, 252),
-                    1,
-                    cv2.LINE_AA,
-                )
-
-                # Feed pre/post circular clip buffer (15 FPS RGB) + temporal keyframe capture
-                self.clip_recorder.add_frame(annotated)
-
-                # Fire triggered alerts (after annotation so the thumbnail shows full evidence)
-                for rule_type, severity, tid, conf, summary, meta in analysis["pending"]:
-                    self._maybe_trigger_alert(
-                        rule_type=rule_type,
-                        severity=severity,
-                        tracker_id=tid,
-                        confidence=conf,
-                        summary=summary,
-                        now_ts=now_ts,
-                        annotated_frame=annotated,
-                        metadata=meta,
+                    hud_text = (
+                        f"GUARDVISION LIVE | {self._display_source} | "
+                        f"{ema_fps:.1f} FPS (AI {cur_inf_fps:.1f} Hz) | Tracks: {active_track_count} | "
+                        f"Pose: {'ON' if self._pose_model is not None else 'OFF'}"
+                    )
+                    (hw, hh), _ = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+                    cv2.rectangle(annotated, (12, 12), (26 + hw, 26 + hh), (15, 23, 42), -1)
+                    cv2.putText(
+                        annotated,
+                        hud_text,
+                        (19, 19 + hh),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5,
+                        (248, 250, 252),
+                        1,
+                        cv2.LINE_AA,
                     )
 
-                ok, jpg_buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-                if ok:
-                    with self._frame_lock:
-                        self._latest_jpeg = jpg_buf.tobytes()
-                        self._frame_seq += 1
+                    # Feed pre/post circular clip buffer (15 FPS RGB) + temporal keyframe capture
+                    self.clip_recorder.add_frame(annotated)
 
-                with self._state_lock:
-                    self._fps = ema_fps
-                    self._active_tracks = active_track_count
+                    ok, jpg_buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                    if ok:
+                        with self._frame_lock:
+                            self._latest_jpeg = jpg_buf.tobytes()
+                            self._frame_seq += 1
 
-                # Pace local MP4 files so real-time durations (10s loitering, 8s unattended) stay accurate
-                if is_local_file:
+                    with self._state_lock:
+                        self._fps = ema_fps
+                        self._active_tracks = active_track_count
+
+                    # Pace capture/display loop to smooth real-time cadence (20-30 FPS)
                     elapsed = time.monotonic() - frame_start_ts
                     sleep_rem = target_frame_interval - elapsed
                     if sleep_rem > 0.002:
                         stop_event.wait(timeout=sleep_rem)
+            finally:
+                frame_ready.set()
+                inf_thread.join(timeout=2.0)
 
         except Exception as exc:
             logger.exception("Unhandled error in VideoMonitorService loop: %s", exc)
